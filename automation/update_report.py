@@ -18,7 +18,8 @@ TRANSITION = {
     "ota5k": ("OTA1000", "OTA5000"), "ota20k": ("OTA5000", "OTA20000"), "ota5k-all": ("OTA5000", "完全开放"),
     "ota20k-again": ("OTA20000", "OTA20000（再一轮）"), "ota-all": ("OTA20000", "完全开放"),
 }
-STATUS_TEXT = {"progress": "放量完成", "partial": "部分完成", "failed": "未放开", "none": "无变化"}
+STATUS_TEXT = {"progress": "放量完成", "partial": "部分完成", "failed": "未放开", "abandoned": "放弃",
+               "none": "无变化"}
 
 
 def _h(x) -> str:
@@ -44,12 +45,16 @@ def collect(requested: str, ids: list[str], dry_run: bool = False, no_cms: bool 
     before = dict(run.get("before", {}))
     steps = list(cur.steps) if cur else []
     cancelled = any(k in str(s.get("detail", "")) for s in steps for k in ("你取消了", "你没有确认", "无法确认"))
+    # 放弃：闸门未达标没有 override，或你在确认时取消了（CMS 一条都没执行）
+    abandoned = cancelled or any(s.get("name") == A.ABANDON_STEP for s in steps)
     any_fail = any(s.get("status") == "fail" for s in steps)
     if dry_run:
         status = "none"
     elif done:
         status = "partial" if (failed or mismatch or any_fail) else "progress"
-    elif cancelled or (not failed and not any_fail):
+    elif abandoned and not failed:
+        status = "abandoned"
+    elif not failed and not any_fail:
         status = "none"
     else:
         status = "failed"
@@ -59,6 +64,8 @@ def collect(requested: str, ids: list[str], dry_run: bool = False, no_cms: bool 
     rows = []
     fail_why = dict(failed)
     mis_why = dict(mismatch)
+    from .check_rules import LAST_MISMATCH
+    mismatch_why = dict(LAST_MISMATCH)
     for rid in ids:
         rec = recs.get(rid, {})
         if rid in done:
@@ -74,12 +81,14 @@ def collect(requested: str, ids: list[str], dry_run: bool = False, no_cms: bool 
         elif rid in mis_why:
             res, cnt = f"不在上一阶段：{mis_why[rid]}", ""
         else:
-            res, cnt = "未处理", ""
+            res, cnt = ("放弃" if status == "abandoned" else "未处理"), ""
+        if rid in mismatch_why and not dry_run:
+            res = f"{res}；✗ CMS/DASS 不一致（{mismatch_why[rid][0]}）"
         rate = ((cur.rates.get(rid) if cur else None) or {}).get("text", "")
         rows.append({"ruleid": rid, "device": rec.get("方案号", ""), "model": rec.get("机型", ""),
                      "ext": rec.get("设备扩展信息", ""), "src": rec.get("源版本", ""), "tgt": rec.get("目标版本", ""),
                      "rate": rate, "users": LAST_USERS.get(rid), "result": res,
-                     "count": "全量" if cnt == -1 else cnt, "ok": rid in done})
+                     "count": "全量" if cnt == -1 else cnt, "ok": rid in done and rid not in mismatch_why})
     sentence = ""
     if cur and cur.option and cur.approved:
         sentence = A.approval_sentence(cur.option, cur.approved, datetime.now().strftime("%Y%m%d"), cur.rates)
@@ -148,18 +157,30 @@ def progress_groups(ids: list[str]) -> list[tuple[list[str], list[dict]]]:
     return list(groups.values())
 
 
+def _head_status(reports: list[dict]) -> str:
+    """整份报告的标题状态：全部放弃 → 放弃；没有放开、有失败 → 未放开；有放开也有失败/放弃 → 部分完成。"""
+    sts = [r["status"] for r in reports]
+    if sts and all(s == "abandoned" for s in sts):
+        return "放弃"
+    if sts and all(s in ("failed", "abandoned") for s in sts):
+        return "未放开"
+    if any(s in ("partial", "failed", "abandoned") for s in sts):
+        return "部分完成"
+    return "放量完成"
+
+
 def render_html(reports: list[dict], originator: str = "") -> str:
     from .rule_info import compress_ids
     devices = sorted({r["device"] for rep in reports for r in rep["rows"] if r["device"]})
     all_ids = [i for rep in reports for i in rep["ids"]]
     when = reports[0]["time"] if reports else ""
-    head_status = ("未放开" if all(r["status"] == "failed" for r in reports) else
-                   "部分完成" if any(r["status"] in ("partial", "failed") for r in reports) else "放量完成")
-    tone = {"放量完成": "#1e40af", "部分完成": "#b45309", "未放开": "#b91c1c"}[head_status]
+    head_status = _head_status(reports)
+    tone = {"放量完成": "#1e40af", "部分完成": "#b45309", "未放开": "#b91c1c", "放弃": "#4b5563"}[head_status]
     sections = []
     for rep in reports:
         n_ok = len(rep["done"])
-        st_tone = {"progress": "#047857", "partial": "#b45309", "failed": "#b91c1c", "none": "#6b7280"}[rep["status"]]
+        st_tone = {"progress": "#047857", "partial": "#b45309", "failed": "#b91c1c", "abandoned": "#4b5563",
+                   "none": "#6b7280"}[rep["status"]]
         bars = "".join(
             f'<div style="margin:8px 0 14px 0;"><div style="{FONT}font-size:12px;color:#6b7280;margin-bottom:6px;">'
             f'{_h("全部 " + str(len(gids)) + " 条" if len(progress_groups(rep["ids"])) == 1 else compress_ids(gids))}'
@@ -172,7 +193,8 @@ def render_html(reports: list[dict], originator: str = "") -> str:
         trs = []
         for i, r in enumerate(rep["rows"]):
             bg = "#ffffff" if i % 2 == 0 else "#fafafa"
-            res_tone = "#047857" if r["ok"] else ("#b91c1c" if r["result"].startswith("失败") else "#6b7280")
+            res_tone = "#047857" if r["ok"] else ("#b91c1c" if (r["result"].startswith("失败") or "不一致" in r["result"])
+                                                  else "#6b7280")
             users = "-" if r["users"] is None else f"{r['users']:,}"
             cells = [f'<b style="color:#1d4ed8;">{_h(r["ruleid"])}</b>', _h(r["model"] or "-"), _h(r["ext"] or "-"),
                      f'<span style="font-family:Menlo,Consolas,monospace;">{_h(r["src"] or "-")}</span>',
@@ -227,8 +249,7 @@ def subject_for(reports: list[dict]) -> str:
     ids = [i for rep in reports for i in rep["ids"]]
     moves = " / ".join(dict.fromkeys(f"{rep['from']} → {rep['to']}" for rep in reports))
     dev = devices[0] if len(devices) == 1 else f"{len(devices)} 个设备类型"
-    tag = ("【失败】" if all(r["status"] == "failed" for r in reports) else
-           "【部分失败】" if any(r["status"] in ("partial", "failed") for r in reports) else "")
+    tag = {"未放开": "【失败】", "部分完成": "【部分失败】", "放弃": "【放弃】"}.get(_head_status(reports), "")
     return f"{tag}[OTA 灰度放开] {dev} {compress_ids(ids)} {moves}（{len(ids)} 条）"
 
 
@@ -311,6 +332,12 @@ def _selftest() -> int:
                     {"ruleid": "2", "device": "DEV", "model": "m", "ext": "e2", "src": "0100AQ0101", "tgt": "0100BQ0202",
                      "rate": "", "users": None, "result": "失败：执行后累计检测数不对", "count": "", "ok": False}]}
     check("主题：部分失败、设备、阶段", subject_for([rep]) == "【部分失败】[OTA 灰度放开] DEV 1~2 OTA5000 → OTA20000（2 条）")
+    ab = dict(rep, status="abandoned", done=[], failed=[])
+    check("主题：闸门未达标 / 取消 → 【放弃】，不是【失败】",
+          subject_for([ab]).startswith("【放弃】[OTA 灰度放开]") and "放弃" in render_html([ab])
+          and "未放开" not in render_html([ab]).split("</title>")[1].split("灰度进度")[0]
+          and subject_for([dict(rep, status="failed", done=[])]).startswith("【失败】")
+          and subject_for([dict(rep, status="progress"), ab]).startswith("【部分失败】"))
     check("主题：全部成功没有标记", subject_for([dict(rep, status="progress")]).startswith("[OTA 灰度放开] DEV"))
     import tempfile
     db = tempfile.mkdtemp()

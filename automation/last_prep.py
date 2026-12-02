@@ -50,32 +50,74 @@ def forget(excel_path: str) -> bool:
 
 
 # ----------------------------------------------------------------------
-# Excel 附带信息：<Excel 名>.meta.json（目前只有『发起人 / Originator』）。
+# Excel 附带信息（目前只有『发起人 / Originator』）：统一存在项目根目录 .prep_meta.json，
+# 按 Excel 绝对路径索引；不在 Excel 所在目录生成任何文件。
 # 不写进 Excel 本身（标准 18 列 Excel 要导入 CMS，多一列可能导入失败）。
+# 旧版本在 Excel 旁边写过 <Excel 名>.meta.json：读到时自动并入 .prep_meta.json 并删除旧文件。
 # ----------------------------------------------------------------------
 
-def meta_path(excel_path: str) -> str:
+META_FILE = Path(__file__).resolve().parent.parent / ".prep_meta.json"
+
+
+def _legacy_meta_path(excel_path: str) -> str:
     base, _ = os.path.splitext(os.path.abspath(excel_path))
     return base + ".meta.json"
+
+
+def _read_all(meta_file: Path | None = None) -> dict:
+    try:
+        data = json.loads((meta_file or META_FILE).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_all(data: dict, meta_file: Path | None = None) -> None:
+    (meta_file or META_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _migrate_legacy(excel_path: str, meta_file: Path | None = None) -> dict:
+    """Excel 旁边的旧 .meta.json → 并入中央文件后删掉。返回并入后的这条记录。"""
+    key = os.path.abspath(excel_path)
+    old = Path(_legacy_meta_path(excel_path))
+    all_ = _read_all(meta_file)
+    rec = dict(all_.get(key) or {})
+    if not old.is_file():
+        return rec
+    try:
+        legacy = json.loads(old.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        legacy = {}
+    if isinstance(legacy, dict):
+        for k, v in legacy.items():
+            rec.setdefault(k, v)          # 中央文件里已有的值优先
+        all_[key] = rec
+        try:
+            _write_all(all_, meta_file)
+            old.unlink()
+        except OSError:
+            pass
+    return rec
 
 
 def save_meta(excel_path: str, **fields) -> None:
     """合并写入附带信息（空值不覆盖已有值）。写失败不影响主流程。"""
     try:
-        data = load_meta(excel_path)
-        data.update({k: str(v).strip() for k, v in fields.items() if str(v or "").strip()})
-        data["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        Path(meta_path(excel_path)).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                                               encoding="utf-8")
+        key = os.path.abspath(excel_path)
+        rec = _migrate_legacy(excel_path)
+        rec.update({k: str(v).strip() for k, v in fields.items() if str(v or "").strip()})
+        rec["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        all_ = _read_all()
+        all_[key] = rec
+        _write_all(all_)
     except OSError:
         pass
 
 
 def load_meta(excel_path: str) -> dict:
     try:
-        data = json.loads(Path(meta_path(excel_path)).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        return _migrate_legacy(excel_path)
+    except OSError:
         return {}
 
 

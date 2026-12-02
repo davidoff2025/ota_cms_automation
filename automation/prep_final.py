@@ -66,9 +66,10 @@ def _s(v) -> str:
 # ----------------------------------------------------------------------
 
 def check_messages(head: list[str], rows: list[list], defaults: list[str] | None = None,
-                   allow_default: bool = False) -> dict:
+                   allow_default: bool = False, source_text: str = "") -> dict:
     """defaults：引擎内置默认文案。Excel 里的描述有任何一条是默认文案 → ✗（源文件的提示语没解析出来、
-    被引擎悄悄换成了默认文案）；allow_default=True（--default-messages）时只给 ⚠。"""
+    被引擎悄悄换成了默认文案）；allow_default=True（--default-messages）时只给 ⚠。
+    source_text：输入原文。默认文案在原文里能找到（忽略空白差异）→ 是源文件自己写的，和默认文案恰好一样，不算。"""
     name = "升级提示语"
     if head[:2] != ["语种", "描述"]:
         return item(name, "fail", f"表头应为『语种 / 描述』，实际：{head[:2]}")
@@ -95,7 +96,8 @@ def check_messages(head: list[str], rows: list[list], defaults: list[str] | None
             fails.append(f"『{l}』的描述里有制表符，疑似把另一个语种并进来了：『{' '.join(seg.split())[:40]}…』")
     norm = lambda t: " ".join(str(t or "").split())
     dset = {norm(d) for d in (defaults or [])}
-    used_default = [l for l, d in msgs if norm(d) in dset]
+    src = norm(source_text)
+    used_default = [l for l, d in msgs if norm(d) in dset and not (src and norm(d) in src)]
     if used_default:
         msg = (f"提示语用的是内置默认文案（{'、'.join(used_default)}）：源文件里的提示语没有解析出来"
                "（请检查提示语写法；确实要用默认文案加 --default-messages）")
@@ -306,6 +308,11 @@ def _selftest() -> int:
                                                     defaults=dflt)["status"] == "fail")
     check("提示语：默认文案 + --default-messages → warn",
           check_messages(H, [["简体中文", "有新软件版本可用。"]], defaults=dflt, allow_default=True)["status"] == "warn")
+    check("提示语：源文件里本来就写了和默认一样的文案（空白不同）→ 不算默认",
+          check_messages(H, [["简体中文", "有新软件版本可用。"]], defaults=dflt,
+                         source_text="简中\t有新软件版本可用。\n\n")["status"] == "pass"
+          and check_messages(H, [["简体中文", "有新软件版本可用。"]], defaults=dflt,
+                             source_text="简中\t别的文案")["status"] == "fail")
     check("提示语：自己的文案不受影响", check_messages(H, [["简体中文", "中"], ["英语", "en"]], defaults=dflt)["status"] == "pass")
     P = "https://ota-dl.intsmarthub.com"
     check("URL → S3 key", s3_key_from_url(f"{P}/ota/X/20261116/a.zip", P) == "ota/X/20261116/a.zip"

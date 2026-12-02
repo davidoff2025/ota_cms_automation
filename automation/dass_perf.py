@@ -608,9 +608,14 @@ def query_rates_stage1(
                     f"（letters={letters}）；安全失败。", "red"))
         return None
     result: dict[str, dict] = {}
+    dropped = []
     for row in rows:
         rid = norm_ruleid(row.get("ruleid", ""))
         if not rid or rid in result:  # 同键取首次出现；空 ruleid 跳过
+            continue
+        # DASS 的『当前阶段』过滤是模糊匹配（OTA50 会带出 OTA5000、OTA200 会带出 OTA20000），这里再精确比一次。
+        if current_stage and not stage_equals(row.get("stage_text", ""), current_stage):
+            dropped.append(f"{rid}={row.get('stage_text')}")
             continue
         rate_text = row.get("rate_text", "")
         result[rid] = {
@@ -621,7 +626,18 @@ def query_rates_stage1(
             "open_text": row.get("open_text", ""),     # 诊断用：『当前阶段开放时间』
             "users_text": row.get("users_text", ""),   # 『源版本用户数』（放 20K 时用）
         }
+    if dropped and target_ruleids:
+        mine = [d for d in dropped if d.split("=")[0] in target_ruleids]
+        if mine:
+            print(color(f"  （过滤是模糊匹配：{len(mine)} 条本批规则的阶段不是 {current_stage}，不算按该阶段命中："
+                        f"{'、'.join(mine[:12])}{' …' if len(mine) > 12 else ''}）", "dim"))
     return result
+
+
+def stage_equals(stage_text, want: str) -> bool:
+    """报表 / 填报页的阶段文本与 want 精确相等（去空白和千分位逗号）。文本为空（读不到列）时不拦。"""
+    s = str(stage_text or "").replace(",", "").strip()
+    return not want or not s or s == want
 
 
 def read_report_date(fr) -> str:
@@ -636,6 +652,65 @@ def read_report_date(fr) -> str:
         return ""
 
 
+KNOWN_STAGE_NUMS = (50, 200, 1000, 5000, 20000)
+
+
+def normalize_stage(text: str) -> str:
+    """把 DASS 里写错的阶段归一到不大于它的最大标准阶段：OTA1011 → OTA1000（Excel 下拉自动 +1 造成）。
+
+    标准写法原样返回；不是 OTA+数字、或小于 OTA50 的原样返回。"""
+    s = str(text or "").strip()
+    m = re.fullmatch(r"(?i)OTA\s*(\d+)", s)
+    if not m:
+        return s
+    n = int(m.group(1))
+    ok = [k for k in KNOWN_STAGE_NUMS if k <= n]
+    return f"OTA{ok[-1]}" if ok else s
+
+
+def promote_typo_row(d: dict, want_stage: str) -> dict:
+    """按上一阶段查不到、不带阶段查到了该规则的行：成功率一律按这一行判断（> 50% 就通过）。
+
+    - 阶段只是写法有误（OTA1011 → OTA1000）：stage=阶段写法修正，开放时间也用这一行的；
+    - 阶段与 CMS 不符（如要 OTA200、DASS 还是 OTA50）：stage=阶段不符，mismatch=True，单独告警；
+      这一行的开放时间属于别的阶段，不拿来算间隔（open_text 不给）。
+    成功率读不到时返回 {}（仍按未找到处理）。"""
+    rate = parse_percent(d.get("rate_text", ""))
+    if rate is None:
+        return {}
+    typo = is_stage_typo(d.get("stage_text"), want_stage)
+    return {"rate": rate, "stage": STAGE_TYPO if typo else STAGE_MISMATCH,
+            "rate_text": d.get("rate_text", ""), "users_text": d.get("users_text", ""),
+            "open_text": d.get("open_text", "") if typo else "", "stage_raw": d.get("stage_text", ""),
+            "mismatch": not typo}
+
+
+STAGE_TYPO = "阶段写法修正"
+STAGE_MISMATCH = "DASS阶段不符"
+FOUND_STAGES = ("Stage1", "Stage2", STAGE_TYPO, STAGE_MISMATCH)
+
+
+def format_stage_mismatch(rates: dict, want_stage: str) -> list[str]:
+    """DASS 阶段与 CMS 不一致的单独告警（只提醒，不影响闸门判定）。rates = LAST_RATES。"""
+    bad = sorted((r for r, i in rates.items() if i.get("mismatch")), key=lambda x: int(x) if x.isdigit() else 0)
+    if not bad:
+        return []
+    lines = [color(f"\n⚠ DASS 阶段与 CMS 不一致：{len(bad)} 条（CMS 上一阶段应为 {want_stage}）", "yellow")]
+    for rid in bad:
+        i = rates[rid]
+        lines.append(color(f"    Rule ID={rid}  DASS 当前阶段={i.get('stage_raw') or '?'}  "
+                           f"成功率={i.get('rate_text') or '?'}（按这一行判断 > 50%）", "yellow"))
+    lines.append(color("  提醒：可能是展示报表还没同步，或上次没把 DASS『安卓升级状态填报』改到 "
+                       f"{want_stage}；请到 DASS 核对。间隔闸门不使用这些行的开放时间。", "yellow"))
+    return lines
+
+
+def is_stage_typo(stage_text: str, want_stage: str) -> bool:
+    """报表阶段只是写法有误（归一后正好是要找的上一阶段），例如 want=OTA1000、报表=OTA1011。"""
+    s = str(stage_text or "").strip()
+    return bool(want_stage) and s != want_stage and normalize_stage(s) == want_stage
+
+
 def format_stage_diagnosis(missing: list[str], seen: dict, want_stage: str, report_date: str = "") -> list[str]:
     """把『闸门按阶段过滤查不到』的规则，对照『不按阶段查』时报表里的实际情况，生成诊断行（纯逻辑）。
 
@@ -645,10 +720,22 @@ def format_stage_diagnosis(missing: list[str], seen: dict, want_stage: str, repo
     lines: list[str] = []
     if not missing:
         return lines
-    in_report = [r for r in missing if r in seen]
+    typo = [r for r in missing if r in seen and is_stage_typo(seen[r].get("stage_text"), want_stage)]
+    in_report = [r for r in missing if r in seen and r not in typo]
     not_in = [r for r in missing if r not in seen]
     head = f"\n======== 未找到原因诊断（报表数据日期：{report_date or '未知'}）========"
     lines.append(color(head, "yellow"))
+    if typo:
+        lines.append(color(
+            f"  ⚠ {len(typo)} 个 Rule ID 的 DASS『当前阶段』写法有误（应为 {want_stage!r}，"
+            "像是 Excel 下拉时数字自动 +1）。已按 {want_stage} 计入闸门（用该行的成功率 / 用户数 / 开放时间）："
+            .replace("{want_stage}", want_stage), "yellow"))
+        for rid in sorted(typo, key=lambda x: int(x) if x.isdigit() else 0):
+            d = seen[rid]
+            lines.append(f"    Rule ID={rid!r}  DASS 当前阶段={d.get('stage_text')!r} → {want_stage}  "
+                         f"开放时间={d.get('open_text') or '?'}  成功率={d.get('rate_text') or '?'}")
+        lines.append(color(f"  建议到 DASS『安卓升级状态填报』把这些行的当前阶段改回 {want_stage}"
+                           "（本次 update 写 DASS 时也会改成新阶段）。", "yellow"))
     if in_report:
         lines.append(color(
             f"  {len(in_report)} 个 Rule ID 在报表里【存在】，但『当前阶段』不是闸门要找的 {want_stage!r}：", "yellow"))
@@ -657,9 +744,8 @@ def format_stage_diagnosis(missing: list[str], seen: dict, want_stage: str, repo
             lines.append(f"    Rule ID={rid!r}  报表当前阶段={d.get('stage_text') or '?'!r}  "
                          f"开放时间={d.get('open_text') or '?'}  成功率={d.get('rate_text') or '?'}")
         lines.append(color(
-            "  可能原因：展示报表的数据按日期快照、滞后于『安卓升级状态填报』——填报里已是上一阶段，"
-            "报表还停在更早的阶段。此时报表里的成功率属于更早阶段的人群，不能代表上一阶段，"
-            "所以仍按『未找到』中止；等报表同步（日期推进到阶段变更之后）再重试。", "yellow"))
+            "  可能原因：展示报表按日期快照、还没同步到阶段变更之后；或上次没把 DASS 填报改到上一阶段。"
+            "成功率仍按报表里这一行判断（> 50% 通过），阶段不符单独告警，请到 DASS 核对。", "yellow"))
     if not_in:
         lines.append(color(
             f"  {len(not_in)} 个 Rule ID 连不带阶段条件也查不到：{sorted(not_in)}。"
@@ -763,7 +849,8 @@ def check_success_rate(fr, page, records, option: str, print_report: bool = True
                         f"（letters={letters}）；安全失败，abort 升级。", "red"))
             _shot(page, "perf_missing_columns")
             return False
-        matches = [r for r in rows if norm_ruleid(r.get("ruleid", "")) == rid]
+        matches = [r for r in rows if norm_ruleid(r.get("ruleid", "")) == rid
+                   and stage_equals(r.get("stage_text", ""), filters.get("当前阶段", ""))]
         if matches:
             rate = parse_percent(matches[0].get("rate_text", ""))
             found_rate[rid] = {
@@ -784,9 +871,11 @@ def check_success_rate(fr, page, records, option: str, print_report: bool = True
         try:
             seen = _diagnose_missing(fr, page, not_found, excel_by_ruleid, PREV_STAGE.get(option, ""))
             # 把报表里实际查到的数值挂到该规则上，逐条明细里作为『仅供参考』显示（不改变判定）。
+            want = PREV_STAGE.get(option, "")
             for rid, d in (seen or {}).items():
                 if rid in found_rate and found_rate[rid].get("stage") == "未找到":
                     found_rate[rid]["fallback"] = d
+                    found_rate[rid].update(promote_typo_row(d, want))
         except Exception as e:
             print(color(f"  （未找到原因诊断跳过：{e}）", "dim"))
 
@@ -805,7 +894,9 @@ def check_success_rate(fr, page, records, option: str, print_report: bool = True
     out = {}
     for rid, info in found_rate.items():
         if info.get("rate") is not None:
-            out[rid] = {"text": info.get("rate_text") or f"{info['rate']:.2f}%", "src": f"{prev} 阶段"}
+            src = (f"DASS 阶段 {info.get('stage_raw') or '?'}，与 CMS 不符" if info.get("mismatch")
+                   else f"{prev} 阶段")
+            out[rid] = {"text": info.get("rate_text") or f"{info['rate']:.2f}%", "src": src}
         elif info.get("fallback", {}).get("rate_text"):
             fb = info["fallback"]
             out[rid] = {"text": fb["rate_text"], "src": f"报表阶段 {fb.get('stage_text') or '?'}，仅供参考"}
@@ -820,10 +911,12 @@ def check_success_rate(fr, page, records, option: str, print_report: bool = True
     LAST_OPEN.clear()
     for rid in excel_ruleids:
         info = found_rate.get(rid, {})
-        if info.get("stage") in ("Stage1", "Stage2") and info.get("open_text"):
+        if info.get("stage") in FOUND_STAGES and info.get("open_text"):   # 阶段不符的行 open_text 为空
             LAST_OPEN[rid] = info["open_text"]
-        if info.get("stage") in ("Stage1", "Stage2"):
-            LAST_USERS[rid], LAST_USERS_NOTE[rid] = parse_users(info.get("users_text")), ""
+        if info.get("stage") in FOUND_STAGES:
+            LAST_USERS[rid] = parse_users(info.get("users_text"))
+            LAST_USERS_NOTE[rid] = (f"DASS 阶段 {info.get('stage_raw') or '?'}（与 CMS 不符）"
+                                    if info.get("mismatch") else "")
         elif (info.get("fallback") or {}).get("users_text"):
             fb = info["fallback"]
             LAST_USERS[rid] = parse_users(fb.get("users_text"))
@@ -938,6 +1031,36 @@ def _selftest_diag(check) -> None:
     })
     check("逐条明细：每个 ID 都显示成功率（含未找到时的报表参考值）",
           "38.43%" in rep and "仅供参考" in rep and "80.00%" in rep and passed is False)
+    check("阶段归一：OTA1011→OTA1000、OTA5003→OTA5000、OTA1000 原样、OTA49/空/乱码原样",
+          normalize_stage("OTA1011") == "OTA1000" and normalize_stage("ota5003") == "OTA5000"
+          and normalize_stage("OTA1000") == "OTA1000" and normalize_stage("OTA49") == "OTA49"
+          and normalize_stage("") == "" and normalize_stage("场测") == "场测")
+    check("写法有误：要 OTA1000、报表 OTA1011 → 是；报表 OTA200 / OTA1000 / 要 OTA20000 报表 OTA5000 → 否",
+          is_stage_typo("OTA1011", "OTA1000") and not is_stage_typo("OTA200", "OTA1000")
+          and not is_stage_typo("OTA1000", "OTA1000") and not is_stage_typo("OTA5000", "OTA20000"))
+    p = promote_typo_row({"stage_text": "OTA1011", "rate_text": "94.50%", "users_text": "58037",
+                          "open_text": "20261109"}, "OTA1000")
+    check("写法有误的行按正式命中计入（成功率 / 用户数 / 开放时间）",
+          p.get("rate") == 94.5 and p.get("stage") == STAGE_TYPO and p.get("open_text") == "20261109"
+          and not p.get("mismatch"))
+    m = promote_typo_row({"stage_text": "OTA50", "rate_text": "89.33%", "users_text": "368",
+                          "open_text": "20261116"}, "OTA200")
+    check("阶段与 CMS 不符：成功率照样按 > 50% 判断、标 mismatch、不用它的开放时间",
+          m.get("rate") == 89.33 and m.get("mismatch") and m.get("stage") == STAGE_MISMATCH
+          and m.get("open_text") == "" and promote_typo_row({"stage_text": "OTA50", "rate_text": ""}, "OTA200") == {})
+    _, okm = format_gate_report({"65345", "65346"}, {"65345": m, "65346": {**m, "rate": 49.0, "rate_text": "49.00%"}})
+    check("阶段不符：89.33% 通过、49% 不通过（严格 > 50%）", okm is False and "89.33" in _ and "49.00" in _)
+    wl = "\n".join(format_stage_mismatch({"65345": m, "65091": {"rate": 97.0}}, "OTA200"))
+    check("阶段不符单独告警：列出 DASS 阶段、提醒核对", "65345" in wl and "OTA50" in wl and "65091" not in wl
+          and format_stage_mismatch({"x": {"rate": 1}}, "OTA200") == [])
+    out2 = "\n".join(format_stage_diagnosis(["65080"], {"65080": {"stage_text": "OTA1011", "rate_text": "94.50%"}},
+                                            "OTA1000"))
+    check("诊断：写法有误单独说明（不说报表滞后）", "写法有误" in out2 and "滞后" not in out2)
+    _, ok2 = format_gate_report({"65080"}, {"65080": {"fallback": {}, **p}})
+    check("写法修正后 94.5% 放行", ok2 is True)
+    check("阶段精确比对：OTA5000 ≠ OTA50、OTA20000 ≠ OTA200、千分位/空白忽略、没要求阶段不拦",
+          not stage_equals("OTA5000", "OTA50") and not stage_equals("OTA20000", "OTA200")
+          and stage_equals(" OTA200 ", "OTA200") and stage_equals("OTA5000", "") and stage_equals("", "OTA50"))
 
 
 def _selftest() -> int:

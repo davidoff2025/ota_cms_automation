@@ -112,6 +112,7 @@ def _step_mac_group(args, sj, device_code: str, mac_group: str, raw_text: str = 
         return 0
     rows = sj.get("rows", []) if isinstance(sj, dict) else []
     scanned = scan_rows(rows)
+    want = (mac_group or "").strip() or group_name(device_code)
 
     # 逐行列出全部 MAC（原文 → 后 8 位），看不懂的片段单独标出。
     print("  逐行场测 MAC（原文 → 后 8 位）：")
@@ -135,11 +136,11 @@ def _step_mac_group(args, sj, device_code: str, mac_group: str, raw_text: str = 
 
     bad = [r for r in scanned if r["bad"]]
     if bad:
-        _mac_failed_banner(group_name(device_code), "以下行的 MAC 写法看不懂（要么是完整 12 位 MAC 如 cc:12:28:cd:db:d8，要么是后 8 位如 b7fc8ce6）："
+        _mac_failed_banner(want, "以下行的 MAC 写法看不懂（要么是完整 12 位 MAC 如 cc:12:28:cd:db:d8，要么是后 8 位如 b7fc8ce6）："
                            + "；".join(f"第{r['row']}行 {r['model']}『{', '.join(r['bad'])}』" for r in bad))
         return 1
     if not macs:
-        _mac_failed_banner(group_name(device_code), "输入里没有找到任何场测 MAC 地址"
+        _mac_failed_banner(want, "输入里没有找到任何场测 MAC 地址"
                            "（确实不需要 MAC 组，请加 --no-mac）")
         return 1
     without = [r for r in scanned if not r["macs"]]
@@ -150,14 +151,13 @@ def _step_mac_group(args, sj, device_code: str, mac_group: str, raw_text: str = 
     if not device_code:
         _mac_failed_banner("测试<设备类型代码>", "没有设备类型代码，无法检查 MAC 组（可加 --device-code）")
         return 1
-    want = group_name(device_code)
-    if mac_group and mac_group.strip() != want:
-        print(_warn(f"映射表/输入里的 MAC 组是『{mac_group}』，这里检查的是『{want}』。"))
+    if want != group_name(device_code):
+        print(_warn(f"MAC 组用的是『{want}』，不是默认的『{group_name(device_code)}』。"))
     from playwright.sync_api import sync_playwright
     from .cms_mac import ensure_macs
     with sync_playwright() as p:
         res = ensure_macs(p, device_code, macs, assume_yes=args.assume_yes,
-                          dry_run=args.mac_dry_run, read_only=args.no_upload)
+                          dry_run=args.mac_dry_run, read_only=args.no_upload, group=want)
     if out is not None:
         out["res"] = res   # 最终检查直接用这次结果，不再重复登录查 CMS
     st = res["status"]
@@ -169,6 +169,30 @@ def _step_mac_group(args, sj, device_code: str, mac_group: str, raw_text: str = 
         return 0
     _mac_failed_banner(res["group"], res["detail"])
     return 1
+
+
+def _input_default(prompt: str, default: str) -> str:
+    """input()，提示里显示 [default]；直接回车 = 用 default。
+    （macOS 自带 Python 的 readline 是 libedit，不支持把默认值预填进输入行，所以放在提示里。）"""
+    try:
+        got = input(prompt).strip()
+    except EOFError:
+        got = ""
+    return got or default
+
+
+def _ask_mac_group(args, device_code: str, mac_group: str) -> str:
+    """场测 MAC 组名称：默认『测试<设备类型代码>』（映射表里有就用映射表的）。
+
+    交互终端会询问，提示里显示 [默认值]，直接回车 = 不改；--mac-group / --yes / 非交互 / --no-mac 不询问。"""
+    from .mac_group import group_name
+    default = (mac_group or "").strip() or (group_name(device_code) if device_code else "")
+    if args.mac_group.strip() or args.assume_yes or args.no_mac or not sys.stdin.isatty() or not default:
+        return default
+    got = _input_default(f"场测 MAC 组名称 [{default}]（直接回车用默认，或输入新的组名）：", default)
+    if got != default:
+        print(_warn(f"MAC 组改用『{got}』（默认是『{default}』）：Excel『MAC组』列、CMS MAC 组检查都按这个组。"))
+    return got
 
 
 def _ask_originator(args, output_path: str) -> str:
@@ -843,6 +867,9 @@ def _main() -> int:
                 print("已取消：设备信息与映射表不一致，未生成。", file=sys.stderr)
                 return 2
 
+    # (1c) 场测 MAC 组名称：默认『测试<设备类型代码>』，交互时可改（回车不改）。
+    mac_group = _ask_mac_group(args, device_code, mac_group)
+
     try:
         sj = eng.parse_excel(args.file) if excel_input else eng.parse_pasted_text(text)
     except Exception as e:
@@ -886,6 +913,17 @@ def _main() -> int:
     print(_c("—— 步骤1：生成 Excel ——", "bold"))
     content_hash = _file_fingerprint(args.file) if excel_input else _source_fingerprint(text)
     reused = None if args.force else _find_existing_excel(out_dir, content_hash)
+    if reused and mac_group:
+        # 内容相同、但这次选的 MAC 组和那份 Excel 不一样 → 不复用，按新的 MAC 组重新生成。
+        try:
+            from . import prep_final as _F
+            _rh, _rr = _F.read_sheet(reused, "升级规则")
+            _old = sorted({r["mac_group"] for r in _F.rule_rows(_rh, _rr)})
+        except Exception:
+            _old = []
+        if _old and _old != [mac_group]:
+            print(_warn(f"已有相同内容的 Excel，但 MAC 组是『{'、'.join(_old)}』，这次是『{mac_group}』：重新生成。"))
+            reused = None
     if reused:
         output_path = reused
         final_device_code = device_code or ""
@@ -935,7 +973,9 @@ def _main() -> int:
     # 收尾：最终检查（MAC 组 / 提示语 / S3 / 行数）。通过才把这份 Excel 记为『最近 prep』。
     def finish(s3_check: bool, local_md5_ok: set) -> int:
         rc2 = _final_checks(args, output_path, final_device_code, mac_out.get("macs", []), mac_out.get("res"),
-                            parsed_rows, s3_check=s3_check, local_md5_ok=local_md5_ok)
+                            parsed_rows, s3_check=s3_check, local_md5_ok=local_md5_ok,
+                            source_text=_excel_all_text(args.file) if excel_input else text,
+                            mac_group=mac_group)
         if rc2:
             return _stop(output_path, rc2)
         from . import last_prep
@@ -1347,14 +1387,14 @@ def _final_mac_item(F, args, group: str, macs: list[str], res: dict | None, col_
 
 def _final_checks(args, output_path: str, device_code: str, macs: list[str], mac_res: dict | None,
                   parsed_rows: int,
-                  s3_check: bool, local_md5_ok: set) -> int:
+                  s3_check: bool, local_md5_ok: set, source_text: str = "", mac_group: str = "") -> int:
     """prep 最终检查：MAC 组 / 提示语 / 升级包 S3 / 规则行数。有 ✗ 返回 1。"""
     from . import prep_final as F
     from .mac_group import group_name
     from .otagen import config as otagen_config
     print(_c("—— 步骤4：最终检查 ——", "bold"))
     items = []
-    group = group_name(device_code)
+    group = (mac_group or "").strip() or group_name(device_code)
     rh, rrows = F.read_sheet(output_path, "升级规则")
     rr = F.rule_rows(rh, rrows)
 
@@ -1369,7 +1409,8 @@ def _final_checks(args, output_path: str, device_code: str, macs: list[str], mac
     mh, mrows = F.read_sheet(output_path, "升级提示语")
     from .otagen.engine import OTAEngine
     defaults = [m["description"] for m in OTAEngine().app.get_default_ota_messages()]
-    items.append(F.check_messages(mh, mrows, defaults=defaults, allow_default=args.default_messages))
+    items.append(F.check_messages(mh, mrows, defaults=defaults, allow_default=args.default_messages,
+                                  source_text=source_text))
 
     # 4) 升级包 / S3。
     aws_prefix = otagen_config.AWS_PREFIX

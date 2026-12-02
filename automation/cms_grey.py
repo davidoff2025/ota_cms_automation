@@ -138,13 +138,22 @@ def _form_item(page, label: str):
 
 
 def open_online_rules(page) -> None:
-    """打开「整机升级管理 → 在线规则」页。"""
-    page.goto(config.CMS_UPEVENT_URL, wait_until="domcontentloaded")
-    page.wait_for_timeout(2500)
-    page.locator(".ant-menu-item", has_text=re.compile(r"^\s*在线规则\s*$")).first.click()
-    _form_item(page, "批量规则ID").wait_for(state="visible", timeout=15000)
-    page.wait_for_timeout(1500)
-    print("  ✓ 已打开『在线规则』页")
+    """打开「整机升级管理 → 在线规则」页。CMS 偶尔加载慢：最多试 3 次，仍不行就截图并报清楚的错。"""
+    last = None
+    for attempt in range(1, 4):
+        try:
+            page.goto(config.CMS_UPEVENT_URL, wait_until="domcontentloaded")
+            page.wait_for_timeout(2500 * attempt)
+            page.locator(".ant-menu-item", has_text=re.compile(r"^\s*在线规则\s*$")).first.click(timeout=15000)
+            _form_item(page, "批量规则ID").wait_for(state="visible", timeout=15000)
+            page.wait_for_timeout(1500)
+            print("  ✓ 已打开『在线规则』页" + (f"（第 {attempt} 次）" if attempt > 1 else ""))
+            return
+        except Exception as e:   # playwright TimeoutError 等
+            last = e
+            print(warn(f"  『在线规则』页第 {attempt} 次没打开（CMS 加载慢？），" + ("重试 ..." if attempt < 3 else "放弃。")))
+    _shot(page, "online_rules_fail")
+    raise RuntimeError(f"CMS『在线规则』页打不开（试了 3 次，见 artifacts/*_online_rules_fail.png）：{str(last)[:120]}")
 
 
 def set_device_type(page, code: str) -> bool:
@@ -254,12 +263,25 @@ def batch_type_is(page, value: str = BATCH_TYPE) -> bool:
         return False
 
 
-def configure_stage(page, option: str, dry_run: bool = False) -> tuple[bool, str]:
+BASE_BEFORE_20K = 6255   # 进入 20000阶段 之前的累计（5 + 50 + 200 + 1000 + 5000）
+
+
+def again_count(before: int | None, step: int = 20000) -> int | None:
+    """再放一轮 20K 时『累计检测数』那一格要填的数：累计 = 6255 + 这一格 → 这一格 = 执行前累计 − 6255 + 20000。
+    26255 → 40000（累计 46255）；46255 → 60000（累计 66255）。执行前累计读不出 / 不像 20000阶段 → None。"""
+    if before is None or before < BASE_BEFORE_20K + step:
+        return None
+    return before - BASE_BEFORE_20K + step
+
+
+def configure_stage(page, option: str, dry_run: bool = False, count: int | None = None) -> tuple[bool, str]:
     """『配置最大升级检测数』→ 当前阶段选目标 → 核对累计检测数 → 点弹窗『确 定』。
 
     dry_run=True：走到点『确 定』之前就点『取 消』（只用于验证页面，不写入）。
     """
     label, target = CMS_STAGE[option]["label"], CMS_STAGE[option]["step"]
+    if count is not None:
+        target = count
     page.get_by_role("button", name=re.compile("配置最大升级检测数")).first.click()
     m = page.locator(".ant-modal", has_text="最大升级检测数配置").last
     try:
@@ -280,6 +302,16 @@ def configure_stage(page, option: str, dry_run: bool = False) -> tuple[bool, str
     if label not in chosen:
         _cancel_modal(m)
         return False, f"『当前阶段』选中的是 {chosen!r}，不是 {label!r}"
+    if count is not None:
+        # 再放一轮 20K：选阶段后这一格自动是 20000，要改成 执行前累计 − 6255 + 20000
+        box = m.locator("input.ant-input-number-input:not([disabled])").first
+        try:
+            box.fill(str(count))
+            box.press("Tab")            # 让 antd 的数字框提交这个值
+            page.wait_for_timeout(600)
+        except Exception as e:
+            _cancel_modal(m)
+            return False, f"『累计检测数』填 {count} 失败：{e}"
     counts = m.evaluate("""m => [...m.querySelectorAll('.ant-form-item')]
         .filter(f => (f.querySelector('.ant-form-item-label')?.innerText||'').includes('累计检测数'))
         .map(f => [...f.querySelectorAll('input')].map(i => i.value).join(''))""")
@@ -432,7 +464,23 @@ def run_grey_release(p, option: str, code_of: dict, assume_yes: bool = False,
             return None
 
         # —— 执行 ——
-        for dev, ids in plan:
+        if st["total"] is None:
+            # 再放一轮 20K：每条要填的『累计检测数』取决于它执行前的累计，按执行前累计分组（一组一个值）。
+            regroup = []
+            for dev, ids in plan:
+                by: dict = {}
+                for r in ids:
+                    by.setdefault(again_count(before_cnt.get(r), st["step"]), []).append(r)
+                for cnt, g in by.items():
+                    if cnt is None:
+                        failed += [(r, f"执行前累计检测数 {before_cnt.get(r)!r} 不是 20000阶段的值，算不出这一轮要填多少，未执行")
+                                   for r in g]
+                    else:
+                        regroup.append((dev, g, cnt))
+            exec_plan = regroup
+        else:
+            exec_plan = [(dev, ids, None) for dev, ids in plan]
+        for dev, ids, cnt in exec_plan:
             if not set_device_type(page, dev):
                 failed += [(r, f"设备类型 {dev!r} 选不上") for r in ids]
                 continue
@@ -444,12 +492,14 @@ def run_grey_release(p, option: str, code_of: dict, assume_yes: bool = False,
             if not set_batch_type(page):
                 failed += [(r, "批量操作类型没有切到『批量灰度』，未执行") for r in ids]
                 continue
-            ok_cfg, why = configure_stage(page, option, dry_run=dry_run)
+            ok_cfg, why = configure_stage(page, option, dry_run=dry_run, count=cnt)
             if dry_run:
                 if ok_cfg:
                     tested += ids
+                    shown = (f"『累计检测数』填 {cnt}（累计将为 {BASE_BEFORE_20K + cnt}）" if cnt is not None
+                             else f"检测数自动为 {st['step']}")
                     print(ok(f"测试通过（未执行）：{dev} {', '.join(ids)} —— 搜索、批量灰度、"
-                             f"配置窗口选 {label}、检测数自动为 {st['step']} 均正常；已在配置窗口点『取 消』"))
+                             f"配置窗口选 {label}、{shown} 均正常；已在配置窗口点『取 消』"))
                     _shot(page, "grey_dryrun")
                 else:
                     _shot(page, "grey_dryrun_fail")
@@ -634,6 +684,9 @@ def _selftest() -> int:
     check("分块", [len(x) for x in chunks(list(range(45)))] == [20, 20, 5])
     check("搜索结果核对", _check_exact([{"规则ID": "1"}], ["1"]) == ""
           and "多出" in _check_exact([{"规则ID": "1"}, {"规则ID": "2"}], ["1"]))
+    check("再放一轮 20K 要填的数：26255→40000、46255→60000、读不出/不对→None",
+          again_count(26255) == 40000 and again_count(46255) == 60000 and again_count(None) is None
+          and again_count(6255) is None)
     check("CMS 阶段：按阶段名称；名称空时按累计检测数",
           stage_of_row({"阶段名称": "5000阶段", "累计检测数": "6255"}) == "5000阶段"
           and stage_of_row({"阶段名称": "", "累计检测数": "1,255"}) == "1000阶段"

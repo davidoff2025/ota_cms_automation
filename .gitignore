@@ -12,6 +12,8 @@ automation/otagen/data/device_history.json
 
 # last Excel produced by `deployota prep` (per-machine state)
 .last_prep.json
+# 每份 prep Excel 的附带信息（发起人等），按 Excel 路径索引（per-machine state）
+.prep_meta.json
 # editor
 .vscode/
 

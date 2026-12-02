@@ -633,6 +633,19 @@ def _header_guard(letters: dict, option: str, phase: str) -> list[str]:
     return [c for c in needed if c not in letters]
 
 
+# update --date：写进『当前阶段时间』的日期（YYYYMMDD）；空 = 今天。只在修正 DASS（--no-cms）时用。
+_STAGE_DATE = ""
+
+
+def set_stage_date(day: str) -> None:
+    global _STAGE_DATE
+    _STAGE_DATE = day or ""
+
+
+def stage_date() -> str:
+    return _STAGE_DATE or datetime.now().strftime("%Y%m%d")
+
+
 def run_update(fr, page, records, option: str, on_blocked=None) -> dict:
     """update 路径：查询驱动的两阶段『粗筛批量匹配 + 精准回退』更新已存在行。返回统计字典。
 
@@ -672,7 +685,9 @@ def run_update(fr, page, records, option: str, on_blocked=None) -> dict:
     }
 
     stage_label = STAGE_LABELS[option]
-    stage_time = datetime.now().strftime("%Y%m%d")
+    stage_time = stage_date()
+    if _STAGE_DATE:
+        print(color(f"（--date：当前阶段时间写 {stage_time}，不是今天）", "yellow"))
 
     # —— 构建 Excel 侧集合与按 ruleid 的记录索引（整批构建一次，不逐行重算）——
     excel_targets = {rec.get("目标版本", "") for rec in records if rec.get("目标版本", "")}
@@ -761,6 +776,8 @@ def run_update(fr, page, records, option: str, on_blocked=None) -> dict:
         # C：逐条打印可检索的更新明细（行号 + Rule ID + 方案号 + 来源阶段 + 写入字段值）。
         scheme = excel_by_ruleid.get(ruleid, {}).get("方案号", "")
         print(format_update_detail(row_n, ruleid, scheme, tag, updates))
+        if ok_row:
+            stats.setdefault("written", []).append(ruleid)
         return ok_row
 
     # ———— Stage1：按 方案号×目标版本（+上一阶段）粗筛查询 ————
@@ -906,6 +923,120 @@ def run_update(fr, page, records, option: str, on_blocked=None) -> dict:
     return stats
 
 
+def read_fillin_stages(fr, page, records) -> dict:
+    """只读：按 方案号 + 目标版本（不带阶段）查填报页，返回 {norm_ruleid: [{"stage","time"}, ...]}。
+    同一 ruleid 出现多行时列表里有多条（重复行本身就是问题）。没查到的 ruleid 不在结果里。"""
+    out = _read_fillin_once(fr, page, records)
+    # 网格偶尔没刷新完就被读走 → 漏行。查不到的逐条按设备扩展信息再查，最多两次，避免误报『查不到』。
+    for _ in range(2):
+        miss = [r for r in records if norm_ruleid(r.get("ruleid", "")) and norm_ruleid(r.get("ruleid", "")) not in out]
+        if not miss:
+            break
+        page.wait_for_timeout(1500)
+        for rec in miss:
+            rid = norm_ruleid(rec.get("ruleid", ""))
+            rows, letters, session = _run_query(fr, page, {"方案号": rec.get("方案号", ""), "目标版本": rec.get("目标版本", ""),
+                                                           "设备扩展信息": rec.get("设备扩展信息", "")})
+            page.wait_for_timeout(500)
+            for x in rows:
+                if norm_ruleid(x.get("ruleid", "")) == rid:
+                    out.setdefault(rid, []).append({"stage": str(x.get("当前阶段", "") or "").replace(",", "").strip(),
+                                                    "time": _cell_text(fr, letters, session, x["n"], "当前阶段时间")})
+    return out
+
+
+def _read_fillin_once(fr, page, records) -> dict:
+    want: dict[tuple, set] = {}
+    for rec in records:
+        rid = norm_ruleid(rec.get("ruleid", ""))
+        if rid:
+            want.setdefault((rec.get("方案号", ""), rec.get("目标版本", "")), set()).add(rid)
+    out: dict[str, list] = {}
+    for (scheme, target), rids in sorted(want.items()):
+        rows, letters, session = _run_query(fr, page, {"方案号": scheme, "目标版本": target})
+        if len(rows) >= LIMIT_MAX and len(rids) > 1:
+            # 结果被截断时，逐条按设备扩展信息再查，避免漏行
+            rows = []
+            for rec in records:
+                rid = norm_ruleid(rec.get("ruleid", ""))
+                if rid in rids:
+                    r2, letters, session = _run_query(fr, page, {"方案号": scheme, "目标版本": target,
+                                                                 "设备扩展信息": rec.get("设备扩展信息", "")})
+                    for x in r2:
+                        if norm_ruleid(x.get("ruleid", "")) == rid:
+                            x["_time"] = _cell_text(fr, letters, session, x["n"], "当前阶段时间")
+                            out.setdefault(rid, []).append({"stage": str(x.get("当前阶段", "")).replace(",", ""),
+                                                            "time": x["_time"]})
+            continue
+        for x in rows:
+            rid = norm_ruleid(x.get("ruleid", ""))
+            if rid in rids:
+                out.setdefault(rid, []).append({
+                    "stage": str(x.get("当前阶段", "") or "").replace(",", "").strip(),
+                    "time": _cell_text(fr, letters, session, x["n"], "当前阶段时间")})
+    return out
+
+
+def _cell_text(fr, letters: dict, session, n, col: str) -> str:
+    if not letters.get(col) or session is None:
+        return ""
+    try:
+        return _strip_group_separators(fr.locator(f"#{letters[col]}{n}-0-{session}").inner_text().strip())
+    except Exception:
+        return ""
+
+
+def compare_saved(expect: dict, got: dict) -> list[str]:
+    """expect：{rid: (阶段, 时间)}；got：read_fillin_stages 的结果。返回不一致说明（空 = 全部对）。"""
+    bad = []
+    for rid, (stage, day) in sorted(expect.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 0):
+        rows = got.get(rid) or []
+        if not rows:
+            bad.append(f"{rid}：填报页查不到")
+        elif len(rows) > 1:
+            bad.append(f"{rid}：填报页有 {len(rows)} 行（" + "、".join(f"{r['stage']}/{r['time']}" for r in rows) + "）")
+        elif rows[0]["stage"] != stage or (day and rows[0]["time"] != day):
+            bad.append(f"{rid}：应为 {stage}/{day}，实际 {rows[0]['stage'] or '空'}/{rows[0]['time'] or '空'}")
+    return bad
+
+
+def _verify_saved(page, records, stats: dict, option: str) -> None:
+    """提交后回读：写入的行要是新阶段 + 今天；本来就在目标阶段的只核对阶段。结果写进操作总结。"""
+    from . import action_summary as A
+    print(color("\n—— 提交后回读核对（重新打开填报页，只读）——", "bold"))
+    page.wait_for_timeout(2000)
+    day = stage_date()
+    label = STAGE_LABELS[option]
+    written = set(stats.get("written", []))
+    bad = verify_after_submit(page, records, [r for r in stats["reached"] if r in written], label, day)
+    rest = [r for r in stats["reached"] if r not in written]
+    if rest:
+        bad += verify_after_submit(page, records, rest, label, "")
+    if not bad:
+        print(color(f"✓ 回读确认：{len(stats['reached'])} 个 Rule ID 在 DASS 填报页都是 {label}。", "green"))
+        A.step("DASS 回读核对", A.OK, f"{len(stats['reached'])} 个都是 {label}")
+        return
+    print(color(f"✗ 回读发现 {len(bad)} 处和刚提交的不一致（DASS 没保存住，或被别人改了）：", "red"))
+    for b in bad:
+        print(color(f"    · {b}", "red"))
+    print(color("  请到 DASS『安卓升级状态填报』核对；可用 deployota check <Rule ID> 再查。", "red"))
+    A.step("DASS 回读核对", A.FAIL, f"{len(bad)} 处不一致：" + "；".join(bad[:5]))
+
+
+def verify_after_submit(page, records, reached: list[str], stage_label: str, day: str) -> list[str]:
+    """提交后重新打开填报页，回读 reached 这些规则的阶段和时间。返回不一致说明；读不了返回 ['回读失败：…']。"""
+    try:
+        navigate_to_fillin(page)
+        page.wait_for_timeout(2500)
+        fr = _report_frame(page, "fillin")
+        if fr is None:
+            return ["回读失败：没打开填报页"]
+        recs = [r for r in records if norm_ruleid(r.get("ruleid", "")) in set(reached)]
+        return compare_saved({rid: (stage_label, day) for rid in reached}, read_fillin_stages(fr, page, recs))
+    except Exception as e:
+        return [f"回读失败：{e}"]
+
+
 def _parse_cli(argv: list[str]) -> tuple[str, str | None]:
     """解析位置参数：可给『选项关键字』和/或『Excel 路径』，顺序不限。
 
@@ -1037,7 +1168,7 @@ def _mail_summary(excel: str, originator: str, submitted: bool = False, fill_ok:
     A.step("汇总邮件", A.OK if sent else A.WARN, why + ("" if sent else f"（HTML 已存：{path}）"))
 
 
-def _decide_big_stage(option: str, allow_override: bool, assume_yes: bool) -> str | None:
+def _decide_big_stage(option: str, allow_override: bool, assume_yes: bool, table_shown: bool = False) -> str | None:
     """成功率闸门之后：按本批『源版本用户数』决定实际动作。返回内部阶段键；None = 中止（CMS、DASS 都没动）。"""
     from . import action_summary as A
     from .big_stage import ACTION_TEXT, THRESHOLD, decide, format_table
@@ -1045,9 +1176,10 @@ def _decide_big_stage(option: str, allow_override: bool, assume_yes: bool) -> st
     STEP = f"源版本用户数判断（> {THRESHOLD:,} 才放 20K）"
     users = dict(LAST_USERS)
     rates = dict(getattr(A.CURRENT, "rates", {}) or {})
-    print(color(f"\n======== 源版本用户数判断（> {THRESHOLD:,} 才放 20K，整批一起）========", "bold"))
-    for ln in format_table(users, rates, dict(LAST_USERS_NOTE)):
-        print(ln)
+    if not table_shown:   # 闸门合并表里已经列过每条的用户数，这里不再重复
+        print(color(f"\n======== 源版本用户数判断（> {THRESHOLD:,} 才放 20K，整批一起）========", "bold"))
+        for ln in format_table(users, rates, dict(LAST_USERS_NOTE)):
+            print(ln)
     d = decide(option, users)
     if d["action"] is None:
         print(color(f"⛔ {d['reason']}。", "red"))
@@ -1243,7 +1375,7 @@ def execute(option: str, records: list[dict], excel: str | None = None,
                     A.step(GATE, A.FAIL, "打不开安卓升级展示报表，无法校验，已中止")
                     return 2
                 rate_ok = check_success_rate(fr_perf, page, records, option, print_report=False)
-                # ———— 间隔闸门：距进入上一阶段 > 48 小时（本地阶段记录；没有就用报表开放日期 +2 天）————
+                # ———— 间隔闸门：距进入上一阶段 > 48 小时（DASS 当前阶段开放时间为准；本地记录同日或更晚用本地）————
                 from .dass_perf import LAST_OPEN, LAST_RATES, LAST_USERS, LAST_USERS_NOTE
                 from .gates import check_interval, format_combined
                 from .stage_db import build_state, load_events
@@ -1256,6 +1388,26 @@ def execute(option: str, records: list[dict], excel: str | None = None,
                                               PREV_STAGE.get(option, "上一阶段"), option)
                 for _ln in _lines:
                     print(color(_ln, "bold") if _ln.startswith("\n========") else _ln)
+                # DASS 阶段与 CMS 不一致：单独告警提醒（不影响闸门，成功率仍只看 > 50%）
+                from .dass_perf import format_stage_mismatch
+                for _ln in format_stage_mismatch(dict(LAST_RATES), PREV_STAGE.get(option, "")):
+                    print(_ln)
+                if _st.get("stage_mismatch"):
+                    A.step("DASS 阶段核对", A.WARN,
+                           f"{len(_st['stage_mismatch'])} 条 DASS 阶段与 CMS（{PREV_STAGE.get(option, '')}）不符："
+                           + "、".join(_st["stage_mismatch"]) + "，请到 DASS 核对")
+                # 放 20K：通过闸门后会怎么走（20K / 再一轮 20K / 完全开放）也先列出来，再决定要不要 override。
+                _next = ""
+                if option in ("ota20k", "ota20k-again"):
+                    from .big_stage import ACTION_TEXT, decide
+                    _d = decide(option, dict(LAST_USERS), allow_missing=True)
+                    if _d["action"]:
+                        _next = ACTION_TEXT[_d["action"]]
+                        print(color(f"  源版本用户数判断：{_d['reason']} → 通过闸门后将执行：{_next}", "bold"))
+                        if _d["missing"]:
+                            print(color(f"  （读不到用户数：{'、'.join(_d['missing'])}）", "yellow"))
+                    else:
+                        print(color(f"  源版本用户数判断：{_d['reason']}", "yellow"))
                 int_bad = [x for x in _iv if not x["ok"]]
                 reasons = []
                 if not rate_ok:
@@ -1268,8 +1420,11 @@ def execute(option: str, records: list[dict], excel: str | None = None,
                 A.step(GATE_T, A.OK if not int_bad else A.FAIL,
                        "全部 > 48 小时" if not int_bad else f"{len(int_bad)} 条不满足：" + "、".join(x["rid"] for x in int_bad))
                 if reasons:
+                    if _next:
+                        reasons.append(f"override 后将执行：{_next}")
                     if not _gate_override(allow_gate_override, reasons):
-                        print(color("\n⛔ 闸门未通过：中止本次放量，CMS、DASS 都没动。", "red"))
+                        print(color("\n⛔ 闸门未通过：放弃本次灰度放开，CMS、DASS 都没动。", "red"))
+                        A.step(A.ABANDON_STEP, A.SKIP, "闸门未达标、没有 override，放弃本次灰度放开（CMS、DASS 都没动）")
                         return 2
                     if not rate_ok:
                         A.step(GATE, A.WARN, "未达标，你已人工批复（override）继续")
@@ -1280,7 +1435,7 @@ def execute(option: str, records: list[dict], excel: str | None = None,
 
             # ———— 放 20K：按『源版本用户数』决定 20K / 再一轮 20K / 完全开放（整批一起）————
             if option in ("ota20k", "ota20k-again"):
-                option = _decide_big_stage(option, allow_gate_override, assume_yes)
+                option = _decide_big_stage(option, allow_gate_override, assume_yes, table_shown=True)
                 if option is None:
                     return 2
 
@@ -1427,6 +1582,8 @@ def execute(option: str, records: list[dict], excel: str | None = None,
                 if ok_submit:
                     print(color(f"\n✅ 记录已提交{note}。", "green"))
                     _shot(page, "submitted")
+                    if option != "init" and stats.get("reached"):
+                        _verify_saved(page, records, stats, option)
                 else:
                     print(color("\n⚠ 未能自动提交，请在浏览器手动完成。", "yellow"))
             elif how == "no_tty":

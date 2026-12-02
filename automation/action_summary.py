@@ -15,6 +15,8 @@ from __future__ import annotations
 from ._log import color
 
 OK, WARN, FAIL, SKIP = "ok", "warn", "fail", "skip"
+# 闸门未达标且没有 override → 记这一步；放量报告据此标『放弃』而不是『失败』。
+ABANDON_STEP = "放弃灰度放开"
 
 # 同意语句里的阶段写法
 APPROVAL_STAGE = {"ota50": "OTA50", "ota200": "OTA200", "ota1k": "OTA1000", "ota5k": "OTA5000",

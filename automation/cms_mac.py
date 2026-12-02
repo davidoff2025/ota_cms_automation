@@ -86,9 +86,9 @@ def _pick_select(page, select, code: str) -> bool:
         return False
 
 
-def search_group(page, device_code: str) -> tuple[dict | None, str]:
+def search_group(page, device_code: str, group: str = "") -> tuple[dict | None, str]:
     """列表页按设备类型 + 名称搜『测试<代码>』。返回 (该组的行 {名称, 设备类型, MAC组} 或 None, 问题说明)。"""
-    name = group_name(device_code)
+    name = group or group_name(device_code)
     form_sel = page.locator(".ant-form-item").filter(
         has=page.locator(".ant-form-item-label", has_text="设备类型")).locator(".ant-select").first
     if not _pick_select(page, form_sel, device_code):
@@ -185,14 +185,14 @@ def _save_or_cancel(page, drawer, dry_run: bool) -> str:
 # ----------------------------------------------------------------------
 
 def ensure_macs(p, device_code: str, macs: list[str], assume_yes: bool = False,
-                dry_run: bool = False, read_only: bool = False) -> dict:
-    """确保 macs（后 8 位）都在『测试<device_code>』组里。
+                dry_run: bool = False, read_only: bool = False, group: str = "") -> dict:
+    """确保 macs（后 8 位）都在『测试<device_code>』组里（group 给了就用 group 这个组名）。
 
     read_only=True：只查不改（prep --no-upload 用）；dry_run=True：填好后取消（测试模式）。
     返回 {"status": "ok" | "added" | "created" | "would_add" | "would_create" | "tested" | "cancelled" | "failed",
           "group": 组名, "missing": [...], "detail": 说明}。
     """
-    name = group_name(device_code)
+    name = (group or "").strip() or group_name(device_code)
     res = {"status": "failed", "group": name, "missing": [], "detail": ""}
     if not macs:
         res.update(status="ok", detail="没有场测 MAC，不需要处理")
@@ -203,7 +203,7 @@ def ensure_macs(p, device_code: str, macs: list[str], assume_yes: bool = False,
     try:
         login(page)
         return ensure_macs_on_page(page, device_code, macs, assume_yes=assume_yes,
-                                   dry_run=dry_run, read_only=read_only)
+                                   dry_run=dry_run, read_only=read_only, group=group)
     except Exception as e:
         _shot(page, "mac_error")
         res["detail"] = f"出错：{e}"
@@ -215,9 +215,9 @@ def ensure_macs(p, device_code: str, macs: list[str], assume_yes: bool = False,
 
 
 def ensure_macs_on_page(page, device_code: str, macs: list[str], assume_yes: bool = False,
-                        dry_run: bool = False, read_only: bool = False) -> dict:
+                        dry_run: bool = False, read_only: bool = False, group: str = "") -> dict:
     """同 ensure_macs，但用一个【已登录】的 page（publish 复用自己的浏览器）。做完页面停在 MAC组管理。"""
-    name = group_name(device_code)
+    name = (group or "").strip() or group_name(device_code)
     res = {"status": "failed", "group": name, "missing": [], "detail": ""}
     if not macs:
         res.update(status="ok", detail="没有场测 MAC，不需要处理")
@@ -227,7 +227,7 @@ def ensure_macs_on_page(page, device_code: str, macs: list[str], assume_yes: boo
     print(f"  场测 MAC（后 8 位）：{', '.join(macs)}")
     try:
         open_mac_page(page)
-        row, problem = search_group(page, device_code)
+        row, problem = search_group(page, device_code, name)
         if problem:
             res["detail"] = problem
             print(err(problem))
@@ -314,7 +314,7 @@ def ensure_macs_on_page(page, device_code: str, macs: list[str], assume_yes: boo
             return res
 
         # —— 回读校验 ——
-        row2, problem = search_group(page, device_code)
+        row2, problem = search_group(page, device_code, name)
         ranges = parse_ranges((row2 or {}).get(GROUP_COL, ""))
         still = [m for m in macs if not in_ranges(m, ranges)]
         if problem or not row2 or still:

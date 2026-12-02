@@ -12,7 +12,7 @@ OPTION（只前进）：ota50 / ota200 / ota1k / ota5k / ota20k / ota-all
   1) 按 Rule ID 从部署库取方案号、目标完整版本、设备扩展信息（老批次没明细时读来源 Excel）。
   2) 两道闸门（ota200 起；ota50 不检查）：
        成功率：报表里每个 Rule ID 的成功率都 > 50%（正好 50% 不算）；
-       间隔：距进入上一阶段 > 48 小时（本地阶段记录；没有记录就用报表开放日期 +2 天）。
+       间隔：距进入上一阶段 > 48 小时（以 DASS 当前阶段开放时间为准，满 2 天；本地记录同日或更晚时用本地精确时间）。
      两道都通过 → 全自动：不再问 yes、20K 判断直接执行、DASS 写完自动提交（加 --confirm 恢复逐步确认）。
      任一不通过 → 停下列出原因，原样输入 override 放行整组（--strict 则不询问、直接中止）。
   2b) 放 20K（ota20k）时，再按『源版本用户数』（同一张报表、同一行）整批判断：
@@ -25,9 +25,15 @@ OPTION（只前进）：ota50 / ota200 / ota1k / ota5k / ota20k / ota-all
      你输入 yes → 执行批量操作 → 回读累计检测数 = 目标值才算成功，并记录灰度阶段。
   4) DASS 更新『当前阶段 / 当前阶段时间』（只更新第 3 步成功的）。需要逐组处理时，每组写完会停下，
      输入 approve 提交本组并继续下一组。最后仍由你核对、输入 approve 提交。
+     提交后回读填报页：写入的行必须是新阶段 + 今天。
+  5) 收尾核对（CMS 或 DASS 有任何一边动过就做）：重新读 CMS「在线规则」和 DASS 填报页，
+     每个 Rule ID 两边阶段必须一致（如都是 OTA5000 / 都是完全开放；以 CMS 为准）。
+     不一致 → 标红、操作总结记 ✗、报告里该条写「CMS/DASS 不一致」，退出码 5。
 
 选项：
   --dry-run       测试模式（不做闸门、不执行批量操作、不改 DASS）
+  --date YYYYMMDD 只和 --no-cms 一起用：修正 DASS 时『当前阶段时间』写这个日期（默认今天），
+                  如 ./deployota update ota200 65092-65105 --no-cms --no-mail --date 20261130
   --confirm       每一步都要你确认（CMS 执行前 yes、20K 判断 yes、DASS approve）；默认闸门通过就全自动
   --yes           跳过 CMS 执行前的确认
   --auto-approve  跳过 DASS 提交前的 approve：全部写入成功才自动提交（含逐组提交）；有没成功的仍要你确认。
@@ -41,7 +47,8 @@ OPTION（只前进）：ota50 / ota200 / ota1k / ota5k / ota20k / ota-all
 结束后：放量汇总（带灰度进度条）存到 OTADATA/reports/，发邮件给 数据统计报告（Bcc devinw）；
   有规则放开才发（失败的条目也写进去）；执行了但一条都没放开 → 发失败通知；测试模式 / 取消 / 无变化不发。
   每次 update 记录到 OTADATA/update_runs.jsonl，query / history 能看到灰度进度。
-退出码：0 成功；1 出错；2 参数问题 / 闸门未通过 / 有解析不出的；4 CMS 一个都没放开。
+退出码：0 成功；1 出错；2 参数问题 / 闸门未通过 / 有解析不出的；4 CMS 一个都没放开；
+        5 收尾核对发现 CMS 和 DASS 阶段不一致。
 """
 from __future__ import annotations
 
@@ -165,6 +172,21 @@ def main() -> int:
         from .dass_fill import enable_auto_approve
         enable_auto_approve()
     option = None
+    # --date YYYYMMDD：只修正 DASS 时指定『当前阶段时间』（必须和 --no-cms 一起用）
+    day, has_date = "", False
+    for i, a in enumerate(list(argv)):
+        if a == "--date" or a.startswith("--date="):
+            has_date = True
+            day = a.split("=", 1)[1] if "=" in a else (argv[i + 1] if i + 1 < len(argv) else "")
+            argv = argv[:i] + argv[i + (1 if "=" in a else 2):]
+            break
+    if has_date:
+        why = check_date_arg(day, no_cms)
+        if why:
+            print(err(why), file=sys.stderr)
+            return 2
+        from .dass_fill import set_stage_date
+        set_stage_date(day)
     specs: list[str] = []
     for a in argv:
         if a in ("--skip-missing", "--strict", "--no-cms", "--yes", "--dry-run", "--auto-approve", "--no-mail",
@@ -218,6 +240,21 @@ def main() -> int:
     return r
 
 
+def check_date_arg(day: str, no_cms: bool) -> str:
+    """--date 的值和用法检查；没问题返回空串。"""
+    from datetime import datetime as _dt
+    if not no_cms:
+        return ("--date 只能和 --no-cms 一起用（只修正 DASS）：CMS 是现在真实放开的，"
+                "DASS 写过去的日期会让下一阶段的 48 小时间隔提前放行。")
+    try:
+        d = _dt.strptime(day, "%Y%m%d")
+    except ValueError:
+        return f"--date 要写成 YYYYMMDD（如 20261130），收到 {day!r}。"
+    if d.date() > _dt.now().date():
+        return f"--date {day} 是将来的日期，不允许。"
+    return ""
+
+
 def _one(option, ids, skip_missing, strict, no_cms, assume_yes, dry_run, cms_yes=None, auto=False,
          title: str = "") -> tuple[int, dict | None]:
     """跑一组（一个阶段），返回 (退出码, 放量汇总)。汇总要在操作总结打印（finish）之前收集。"""
@@ -227,6 +264,8 @@ def _one(option, ids, skip_missing, strict, no_cms, assume_yes, dry_run, cms_yes
     from .update_report import collect
     cms_grey.LAST_RUN.clear()
     LAST_USERS.clear()
+    from .check_rules import LAST_MISMATCH
+    LAST_MISMATCH.clear()
     A.start((title or f"update {option}") + ("（测试模式）" if dry_run else ""), ids)
     try:
         rc = _run(option, ids, skip_missing, strict, no_cms, assume_yes, dry_run, cms_yes=cms_yes, auto=auto)
@@ -245,8 +284,13 @@ def auto_plan(ids: list[str], assume_yes: bool, dry_run: bool) -> list[tuple[str
     for rec, _ in resolve_rules(ids, batches)[0]:
         code_of.setdefault(rec["ruleid"], rec.get("方案号", ""))
     print(color(f"update（自动下一阶段）：{len(ids)} 个 Rule ID —— 先在 CMS『在线规则』读当前阶段（只读）", "bold"))
-    with sync_playwright() as p:
-        cms = read_stages(p, {r: c for r, c in code_of.items() if c})
+    try:
+        with sync_playwright() as p:
+            cms = read_stages(p, {r: c for r, c in code_of.items() if c})
+    except Exception as e:
+        print(err(f"读 CMS 阶段失败：{e}"), file=sys.stderr)
+        print(err("已中止，CMS、DASS 都没动；稍后重跑同一条命令即可。"), file=sys.stderr)
+        return None
     from .stage_db import build_state, load_events
     plan, lines, skipped = plan_next(ids, cms, code_of, build_state(load_events()))
     for ln in lines:
@@ -385,8 +429,25 @@ def _run(option, ids, skip_missing, strict, no_cms, assume_yes, dry_run, cms_yes
         print(color("（流程：成功率闸门 → CMS 在线规则灰度放开 → DASS 更新阶段；加 --no-cms 只更新 DASS）", "dim"))
     else:
         A.step("CMS 灰度放开", A.SKIP, "--no-cms：不动 CMS")
-    return execute(option, records, None, allow_gate_override=not strict, before_update=before,
-                   assume_yes=assume_yes)
+    rc = execute(option, records, None, allow_gate_override=not strict, before_update=before,
+                 assume_yes=assume_yes)
+    # ———— 收尾：CMS 和 DASS 的阶段必须一致（有任何一边动过就核对）————
+    from . import cms_grey as _cg
+    from .check_rules import LAST_MISMATCH, post_update_check
+    LAST_MISMATCH.clear()
+    cms_changed = bool(_cg.LAST_RUN.get("done"))
+    dass_changed = bool(A.CURRENT and A.CURRENT.submitted)
+    if cms_changed or dass_changed:
+        from playwright.sync_api import sync_playwright
+        from .active_offline import device_codes_for
+        code_of2, _ = device_codes_for([r["ruleid"] for r in records], batches)
+        for r in records:
+            code_of2.setdefault(r["ruleid"], r.get("方案号", ""))
+        with sync_playwright() as p:
+            ok = post_update_check(p, [r["ruleid"] for r in records], records, code_of2)
+        if not ok and rc == 0:
+            rc = 5
+    return rc
 
 
 def _selftest() -> int:
@@ -406,6 +467,9 @@ def _selftest() -> int:
     ]
     excel = {"65371": {"ruleid": "65371", "方案号": "DEV", "目标版本": "0100UQ1104", "设备扩展信息": "65U73"}}
     r, p = resolve_rules(["65370", "65371", "70000", "99999"], batches, read_excel=lambda path: excel)
+    check("--date：必须带 --no-cms、格式 YYYYMMDD、不能是将来",
+          check_date_arg("20261130", True) == "" and "--no-cms" in check_date_arg("20261130", False)
+          and "YYYYMMDD" in check_date_arg("2026-11-30", True) and "将来" in check_date_arg("20991231", True))
     check("有明细直接用", r[0][0]["设备扩展信息"] == "55U73" and "部署库明细" in r[0][1])
     check("无明细回退读 Excel", r[1][0]["设备扩展信息"] == "65U73" and "来源 Excel" in r[1][1])
     check("只在作废批次 → 问题", ("70000", "只出现在『作废』批次里，不能更新") in p)

@@ -13,20 +13,21 @@ import re
 # 可识别的 MAC 写法：
 #   完整 MAC：6 组两位十六进制，分隔符可以是 : - . 空格 或没有分隔符（12 位连写）
 #   只给后 8 位：8 位十六进制连写（'b7fc8ce6'），或 4 组两位用 : / - 分隔（'b7:fc:8c:e6'）
+#   连写 9~12 位（'d0826e8914'）：只取后 8 位（'826e8914'）
 # 前后不能紧挨着十六进制位，也不能是『分隔符 + 十六进制位』（避免从更长的串里截一段，比如 5 组的残缺 MAC）。
 _MAC_RE = re.compile(
     r"(?i)(?<![0-9a-f])(?<![0-9a-f][:\-])"
-    r"((?:[0-9a-f]{2}[:\-. ]){5}[0-9a-f]{2}|[0-9a-f]{12}|(?:[0-9a-f]{2}[:\-]){3}[0-9a-f]{2}|[0-9a-f]{8})"
+    r"((?:[0-9a-f]{2}[:\-. ]){5}[0-9a-f]{2}|(?:[0-9a-f]{2}[:\-]){3}[0-9a-f]{2}|[0-9a-f]{8,12})"
     r"(?![0-9a-f])(?![:\-][0-9a-f])")
 
 
 def mac_tail8(mac: str) -> str:
     """一个 MAC → 后 8 位（小写）。'cc:12:28:cd:db:d8' → '28cddbd8'。
 
-    也接受已经是 8 位的写法（'28CDDBD8' → '28cddbd8'）。看不懂返回空串。
+    也接受 8 位（'28CDDBD8' → '28cddbd8'）和 9~12 位连写（'d0826e8914' → '826e8914'）。看不懂返回空串。
     """
     h = re.sub(r"(?i)[^0-9a-f]", "", str(mac or ""))
-    if len(h) == 12 or len(h) == 8:
+    if 8 <= len(h) <= 12:
         return h[-8:].lower()
     return ""
 
@@ -152,10 +153,14 @@ def _selftest() -> int:
     check("后 8 位用冒号 / 横线分隔", extract_macs("b7:fc:8c:e6") == ["b7fc8ce6"]
           and extract_macs("1）B7-FC-8C-E6") == ["b7fc8ce6"])
     check("完整 MAC 与后 8 位混写", extract_macs("cc:12:28:cd:db:d8、b7fc8ce7") == ["28cddbd8", "b7fc8ce7"])
-    check("看不懂：少一位 / 7 位 / 10 位 / 5 组残缺",
+    check("看不懂：少一位 / 7 位 / 13 位 / 5 组残缺",
           unrecognized_parts("cc:12:28:cd:db:d") == ["cc:12:28:cd:db:d"]
-          and unrecognized_parts("b7fc8ce") == ["b7fc8ce"] and unrecognized_parts("12b7fc8ce6") == ["12b7fc8ce6"]
+          and unrecognized_parts("b7fc8ce") == ["b7fc8ce"] and unrecognized_parts("12b7fc8ce6123") == ["12b7fc8ce6123"]
           and extract_macs("cc:12:28:cd:db") == [] and unrecognized_parts("cc:12:28:cd:db") == ["cc:12:28:cd:db"])
+    check("连写 9~12 位只取后 8 位：d0826e8914 → 826e8914",
+          extract_macs("d0826e8914") == ["826e8914"] and extract_macs("1）D0826E8914、b7fc8ce6") == ["826e8914", "b7fc8ce6"]
+          and unrecognized_parts("d0826e8914") == [] and mac_tail8("d0826e8914") == "826e8914"
+          and extract_macs("0d0826e8914") == ["826e8914"])
     check("后 8 位区间写法不猜，报看不懂", extract_macs("b7fc8ce6-b7fc8ce7") == []
           and unrecognized_parts("b7fc8ce6-b7fc8ce7") == ["b7fc8ce6-b7fc8ce7"])
     check("看得懂的不报", unrecognized_parts("1）cc:12:28:db:91:ec\n2）a0:00:4c:c8:36:d9") == []

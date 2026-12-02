@@ -8,6 +8,7 @@
   update   -> automation.dass_update       放量：成功率闸门 → CMS 灰度 → DASS 阶段
   offline  -> automation.active_offline    按 Rule ID 下线
   query    -> automation.rule_info         按 Rule ID / 月份查部署信息与灰度阶段
+  check    -> automation.check_rules       只读核对 CMS / DASS / 本地记录的阶段是否一致
   history  -> automation.depdb             部署历史
   mail     -> automation.mail_summary      给已部署的批次补发 HTML 汇总邮件（需 approve）
   help     -> 本菜单；help <子命令> = 该子命令的完整帮助
@@ -30,6 +31,7 @@ _SUBCOMMANDS: dict[str, tuple[str, list[str]]] = {
     "update": ("automation.dass_update", []),
     "history": ("automation.depdb",     []),
     "query":  ("automation.rule_info",  []),
+    "check":  ("automation.check_rules", []),
     "mail":   ("automation.mail_summary", []),
 }
 
@@ -168,11 +170,14 @@ deployota —— 海信海外安卓 OTA 部署统一入口
     ota20k 再看『源版本用户数』（整批，> 20,000 才算大）：
        当前 5K：有大的 → 放 20K；全部 ≤ 20,000 → 直接完全开放
        当前 20K：有大的 → 再放一轮 20K（CMS 累计 +20000，DASS 不改）；全部 ≤ 20,000 → 完全开放
+       （再一轮：配置窗口『累计检测数』填 执行前累计 − 6255 + 20000，如 26255 → 填 40000 → 累计 46255；
+         闸门合并表后面先列出这一步会执行什么，再问 override）
     --dry-run              测试模式：只在 CMS 走一遍（配置窗口点取消），不做闸门、不改 DASS
     --confirm              每一步都要你确认（CMS 执行前 yes、20K 判断 yes、DASS approve）
     --yes                  配合 --confirm：跳过 CMS 执行前、20K 判断结果的 yes 确认
     --auto-approve         DASS 全部写入成功时自动提交（不绕过成功率闸门）
     --no-cms               不动 CMS，只更新 DASS
+    --date YYYYMMDD        配合 --no-cms：修正 DASS 时『当前阶段时间』写这个日期（默认今天）
     --strict               闸门不达标直接中止，不询问 override
     --skip-missing         部署库解析不出的 Rule ID 跳过（默认整体中止）
     --mail-to "…"          放量汇总邮件额外收件人      --no-mail   不发放量汇总邮件
@@ -186,6 +191,8 @@ deployota —— 海信海外安卓 OTA 部署统一入口
 ════════════════════════════════════════════════════════════════════════════════
   query <Rule ID... | 月份>  —— 所属批次、版本、发起人、灰度进度（[■■■■■□□] 5K + 每档日期）、最近一次 update、CMS 状态
     ./deployota query 65370-65379,65385      ./deployota query 2026.04-2026.10
+  check <Rule ID...>  —— 只读核对阶段：CMS『在线规则』/ DASS『安卓升级状态填报』（含当前阶段时间）/ 本地记录
+    三处对不上、DASS 重复行或查不到 → ❌（以 CMS 为准修 DASS）    ./deployota check 65092-65105
   history  —— 部署历史，最新的在最上面；每批带灰度进度 [■■■■■□□] 5K（阶段不同时 5K×4/完全开放×1）
     --device CODE  --originator 姓名  --rule 65370  --limit N（默认 20；0 = 全部）  --export（导出 CSV）
   mail <Rule ID>  —— 给已部署的批次补发 HTML 部署汇总邮件：粘贴收件人 → 看草稿 → 输入 approve 才发送
