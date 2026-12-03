@@ -21,7 +21,7 @@ ABANDON_STEP = "放弃灰度放开"
 # 同意语句里的阶段写法
 APPROVAL_STAGE = {"ota50": "OTA50", "ota200": "OTA200", "ota1k": "OTA1000", "ota5k": "OTA5000",
                   "ota20k": "OTA20000", "ota-all": "OTA完全放开",
-                  "ota5k-all": "OTA完全放开", "ota20k-again": "OTA20000 第2轮"}
+                  "ota5k-all": "OTA完全放开", "ota20k-again": "OTA20000 再一轮"}
 
 
 def short_rate(text: str) -> str:
@@ -35,14 +35,20 @@ def short_rate(text: str) -> str:
     return num + "%"
 
 
-def approval_sentence(option: str, ids: list[str], day: str, rates: dict | None = None) -> str:
+def approval_sentence(option: str, ids: list[str], day: str, rates: dict | None = None,
+                      rounds: list[int] | None = None) -> str:
     """同意（OTA200，20261113，50032~50033）50032:83%，50033:70%。
 
     rates 给了就在后面逐个跟上成功率（rid:成功率，按 Rule ID 升序；查不到写『未查到』）。
+    再放一轮 20K：rounds 为执行后的轮次（按 CMS 累计检测数算，如 86255 → 第4轮）；不给就取最近一次 CMS 执行结果。
     """
     from .rule_info import compress_ids
     ids = sorted(dict.fromkeys(ids), key=lambda x: int(x) if x.isdigit() else 0)
-    head = f"同意（{APPROVAL_STAGE[option]}，{day}，{compress_ids(ids)}）"
+    stage = APPROVAL_STAGE[option]
+    if option == "ota20k-again":
+        from .cms_grey import last_rounds, round_label
+        stage = f"OTA20000 {round_label(last_rounds() if rounds is None else rounds)}"
+    head = f"同意（{stage}，{day}，{compress_ids(ids)}）"
     if rates is None:
         return head
     return head + "，".join(f"{rid}:{short_rate((rates.get(rid) or {}).get('text', '')) or '未查到'}" for rid in ids)
@@ -182,6 +188,14 @@ def _selftest() -> int:
           and "同意（OTA200，" in out and "尚未提交" not in out)
     check("成功率写法", (short_rate("83.00%"), short_rate("70.50%"), short_rate("49.61%"), short_rate(""))
           == ("83%", "70.5%", "49.61%", ""))
+    from . import cms_grey as _cg
+    _cg.LAST_RUN.clear()
+    _cg.LAST_RUN.update(option="ota20k-again", done=["64909", "64910"], before={"64909": 66255, "64910": 66255})
+    check("再放一轮 20K：按 CMS 累计检测数算轮次（66255 → 86255 = 第4轮）",
+          approval_sentence("ota20k-again", ["64909", "64910"], "20261203").startswith("同意（OTA20000 第4轮，20261203，")
+          and approval_sentence("ota20k-again", ["1"], "20261203", rounds=[3, 4]).startswith("同意（OTA20000 第3~4轮，")
+          and approval_sentence("ota20k-again", ["1"], "20261203", rounds=[]).startswith("同意（OTA20000 再一轮，"))
+    _cg.LAST_RUN.clear()
     check("示例格式", approval_sentence("ota200", ["50033", "50032"], "20261113",
                                     {"50032": {"text": "83.00%"}, "50033": {"text": "70.00%"}})
           == "同意（OTA200，20261113，50032~50033）50032:83%，50033:70%")

@@ -289,12 +289,13 @@ AGAIN_NOTE = "20K 再放一轮"
 
 
 def rounds_20k(rid: str, s: dict | None, events: list[dict] | None = None) -> int:
-    """20K 一共放了几轮：第一次到 20K 算 1，之后每条『20K 再放一轮』CMS 备注 +1；没到 20K 返回 0。"""
-    if not s or "20K" not in s.get("阶段", {}):
-        return 0
+    """20K 一共放了几轮：第一次到 20K 算 1，之后每条『20K 再放一轮』CMS 备注 +1；没到 20K 返回 0。
+    本地没有『进入 20K』记录（老批次 / CMS 回补）但有『再放一轮』备注 → 也按 1 + 备注数算。"""
     events = load_events() if events is None else events
     extra = sum(1 for e in events if str(e.get("Rule ID", "")) == rid and e.get("类型") == "CMS"
                 and str(e.get("备注", "")).startswith(AGAIN_NOTE))
+    if (not s or "20K" not in s.get("阶段", {})) and not extra:
+        return 0
     return 1 + extra
 
 

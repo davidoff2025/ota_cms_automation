@@ -93,6 +93,10 @@ def collect(requested: str, ids: list[str], dry_run: bool = False, no_cms: bool 
     if cur and cur.option and cur.approved:
         sentence = A.approval_sentence(cur.option, cur.approved, datetime.now().strftime("%Y%m%d"), cur.rates)
     frm, to = TRANSITION.get(final, ("", final))
+    if final == "ota20k-again" and not dry_run:
+        from .cms_grey import last_rounds, round_label
+        if last_rounds():
+            to = f"OTA20000（{round_label(last_rounds())}）"
     return {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "requested": requested, "action": final,
             "from": frm, "to": to, "ids": list(ids), "done": done, "already": already, "failed": failed,
             "mismatch": mismatch, "rows": rows, "steps": steps, "status": status,

@@ -266,6 +266,29 @@ def batch_type_is(page, value: str = BATCH_TYPE) -> bool:
 BASE_BEFORE_20K = 6255   # 进入 20000阶段 之前的累计（5 + 50 + 200 + 1000 + 5000）
 
 
+def round_of_count(count: int | None, step: int = 20000) -> int | None:
+    """CMS 累计检测数 → 20K 第几轮：26255 → 1，46255 → 2，66255 → 3，86255 → 4。不像 20000阶段 → None。"""
+    if count is None or count < BASE_BEFORE_20K + step or (count - BASE_BEFORE_20K) % step:
+        return None
+    return (count - BASE_BEFORE_20K) // step
+
+
+def last_rounds() -> list[int]:
+    """最近一次 CMS 再放一轮 20K：放开成功的规则执行后是第几轮（去重升序）。不是再一轮 / 读不出 → []。"""
+    if LAST_RUN.get("option") != "ota20k-again":
+        return []
+    before = LAST_RUN.get("before") or {}
+    out = {round_of_count((before.get(r) or 0) + 20000) for r in LAST_RUN.get("done", [])}
+    return sorted(x for x in out if x)
+
+
+def round_label(rounds: list[int]) -> str:
+    """[4] → '第4轮'；[3, 4] → '第3~4轮'；[] → '再一轮'。"""
+    if not rounds:
+        return "再一轮"
+    return f"第{rounds[0]}轮" if len(rounds) == 1 else f"第{rounds[0]}~{rounds[-1]}轮"
+
+
 def again_count(before: int | None, step: int = 20000) -> int | None:
     """再放一轮 20K 时『累计检测数』那一格要填的数：累计 = 6255 + 这一格 → 这一格 = 执行前累计 − 6255 + 20000。
     26255 → 40000（累计 46255）；46255 → 60000（累计 66255）。执行前累计读不出 / 不像 20000阶段 → None。"""
@@ -550,7 +573,7 @@ def run_grey_release(p, option: str, code_of: dict, assume_yes: bool = False,
             from .stage_db import record_cms_note
             record_cms_note(done, "20K 再放一轮：" + "、".join(
                 f"{r} {before_cnt.get(r)}→{(before_cnt.get(r) or 0) + st['step']}" for r in done),
-                f"update ota20k (CMS 第2轮)", code_of)
+                f"update ota20k (CMS 20K {round_label(last_rounds())})", code_of)
         elif done or already:
             # 阶段记录以 CMS 灰度放开成功（回读阶段名称 = 目标阶段）为准。
             from .stage_db import record_stage
@@ -686,6 +709,8 @@ def _selftest() -> int:
           and "多出" in _check_exact([{"规则ID": "1"}, {"规则ID": "2"}], ["1"]))
     check("再放一轮 20K 要填的数：26255→40000、46255→60000、读不出/不对→None",
           again_count(26255) == 40000 and again_count(46255) == 60000 and again_count(None) is None
+          and round_of_count(26255) == 1 and round_of_count(66255) == 3 and round_of_count(86255) == 4
+          and round_of_count(6255) is None and round_of_count(50000) is None
           and again_count(6255) is None)
     check("CMS 阶段：按阶段名称；名称空时按累计检测数",
           stage_of_row({"阶段名称": "5000阶段", "累计检测数": "6255"}) == "5000阶段"
