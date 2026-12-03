@@ -163,6 +163,7 @@ CMS_HEADED=false ./deployota update ota200 65370-65379 --yes --auto-approve   # 
 ./deployota update ota200 65370,65375       # 按 Rule ID 更新
 ./deployota query 65370-65379,65385         # 查这些 Rule ID 属于哪个批次
 ./deployota check 65092-65105                # 只读核对 CMS / DASS / 本地记录的阶段是否一致
+./deployota queue list                       # 任务队列：看待批准 / 待执行 / 失败的任务
 ./deployota update ota200 65092-65105 --no-cms --no-mail --date 20261130   # 只修正 DASS，当前阶段时间写指定日期
 ./deployota history --device MT9655 --limit 50
 ./deployota history --originator 张三 --export
@@ -852,3 +853,54 @@ ota_cms_automation/
   run_prep.sh / run_active_ota.sh / run_dass.sh / run_login.sh   # 旧入口，仍可用
   requirements.txt
 ```
+
+## 任务队列（deployota queue）
+
+任务来源（邮件读取、HiChat 读取、手工）只往队列里写任务；OTA 项目批准、执行、写回结果。两边只约定队列格式。
+
+目录 `OTADATA/queue/`（环境变量 `OTA_QUEUE_DIR` 可改），一个任务一个 JSON，所在子目录就是状态：
+`new/`（等批准）→ `approved/` → `running/` → `done/` 或 `failed/`；`rejected/` 是拒绝的。原始输入放 `files/<id>/`，执行日志 `logs/<id>.log`。
+
+```bash
+./deployota queue add release --platform MT9603AndrGTV4K 65092-65105 [--stage ota1k]   # 灰度放开：平台 + Rule ID
+./deployota queue add deploy --file 申请.txt --originator 姓名 --mail-to "王敏 <wangmin3@hisense.com>"   # 场测部署：txt + 发起人 + 通知的人
+./deployota queue list [--all]
+./deployota queue show <id>
+./deployota queue approve <id>      # new / failed → approved
+./deployota queue reject <id> --reason "…"
+./deployota queue run [--id <id>] [--auto-release]
+```
+
+两种任务：
+
+| 类型 | 必填 | 执行 |
+|---|---|---|
+| `deploy` 场测部署 | txt 文件、`originator`（发起人）、`mail_to`（完成后汇总邮件发给谁） | `publish --file … --originator … --mail-to …` |
+| `release` 灰度放开 | `platform`（平台 = 设备类型代码）、`rule_ids` | `update <Rule ID>`（不写 stage = 按 CMS 自动下一阶段） |
+
+- release 的平台在加入、批准、执行前都核对：每个 Rule ID 在部署库里的设备类型代码必须是这个平台，混进别的平台或库里查不到就不执行。
+- `release` → `deployota update`：闸门、20K 判断、CMS / DASS 收尾核对照常；非交互运行时闸门不过直接放弃，不会自动 override。
+- `deploy` → `deployota publish --file …`：只在终端里交互执行（MAC 组、DASS 提交等仍要你确认）；定时（非交互）运行时跳过、留在 `approved/`。
+- `--auto-release`：`new/` 里的 release 不用批准直接执行（闸门把关）；deploy 始终要批准。
+- 任务字段逐项校验、只拼白名单参数、不经过 shell；Rule ID 只认数字、逗号、`-`、`~`。
+- 同一时间只跑一个 `queue run`；上次中途被打断、留在 `running/` 的任务不会自动重跑，会移到 `failed/` 让你核对。
+- 退出码：`0` 全部成功（或没有要执行的）；`1` 有任务失败；`2` 参数问题；`3` 已有 queue run 在执行。
+
+任务 JSON 格式（来源项目按这个写进 `new/`）：
+
+```json
+{
+  "schema": 1,
+  "id": "20261204-091200-release-65092-65105",
+  "type": "release",
+  "created": "2026-12-04 09:12:00",
+  "source": {"channel": "mail", "msg_id": "<Message-ID>", "sender": "…", "subject": "…", "time": "…"},
+  "note": "",
+  "release": {"platform": "MT9603AndrGTV4K", "rule_ids": "65092-65105", "stage": ""},
+  "input": {"file": "申请.txt", "originator": "Vivi Gu", "mail_to": "王敏 <wangmin3@hisense.com>", "device_code": "", "mac_group": ""},
+  "approved_by": "", "approved_at": "", "result": {}, "history": []
+}
+```
+
+`release` 任务只需 `release`；`deploy` 任务只需 `input`（`file` 为相对路径时按 `files/<id>/` 解析，只能是 .txt）。
+

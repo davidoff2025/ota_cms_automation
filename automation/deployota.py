@@ -9,6 +9,7 @@
   offline  -> automation.active_offline    按 Rule ID 下线
   query    -> automation.rule_info         按 Rule ID / 月份查部署信息与灰度阶段
   check    -> automation.check_rules       只读核对 CMS / DASS / 本地记录的阶段是否一致
+  queue    -> automation.task_queue        任务队列：来源写入 → 你批准 → 逐个执行 deploy / release
   history  -> automation.depdb             部署历史
   mail     -> automation.mail_summary      给已部署的批次补发 HTML 汇总邮件（需 approve）
   help     -> 本菜单；help <子命令> = 该子命令的完整帮助
@@ -32,6 +33,7 @@ _SUBCOMMANDS: dict[str, tuple[str, list[str]]] = {
     "history": ("automation.depdb",     []),
     "query":  ("automation.rule_info",  []),
     "check":  ("automation.check_rules", []),
+    "queue":  ("automation.task_queue",  []),
     "mail":   ("automation.mail_summary", []),
 }
 
@@ -193,6 +195,9 @@ deployota —— 海信海外安卓 OTA 部署统一入口
     ./deployota query 65370-65379,65385      ./deployota query 2026.04-2026.10
   check <Rule ID...>  —— 只读核对阶段：CMS『在线规则』/ DASS『安卓升级状态填报』（含当前阶段时间）/ 本地记录
     三处对不上、DASS 重复行或查不到 → ❌（以 CMS 为准修 DASS）    ./deployota check 65092-65105
+  queue list | show <id> | add release --platform 平台 <IDs> | add deploy --file 申请.txt --originator 姓名 --mail-to "…" | approve <id> | reject <id> | run
+    任务队列（OTADATA/queue/）：邮件 / HiChat / 手工写入 new/ → 你 approve → queue run 逐个执行，结果写回任务
+    release 走 update（闸门照常）；deploy 走 publish --file，只能在终端交互执行；--auto-release 让 release 不用批准
   history  —— 部署历史，最新的在最上面；每批带灰度进度 [■■■■■□□] 5K（阶段不同时 5K×4/完全开放×1）
     --device CODE  --originator 姓名  --rule 65370  --limit N（默认 20；0 = 全部）  --export（导出 CSV）
   mail <Rule ID>  —— 给已部署的批次补发 HTML 部署汇总邮件：粘贴收件人 → 看草稿 → 输入 approve 才发送
