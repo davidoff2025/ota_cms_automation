@@ -571,7 +571,7 @@ def run_grey_release(p, option: str, code_of: dict, assume_yes: bool = False,
         if option == "ota20k-again" and done:
             # 阶段还是 20K（时间线不变），在 CMS 备注里记下这一轮。
             from .stage_db import record_cms_note
-            record_cms_note(done, "20K 再放一轮：" + "、".join(
+            record_cms_note(done, f"20K 再放一轮（{round_label(last_rounds())}）：" + "、".join(
                 f"{r} {before_cnt.get(r)}→{(before_cnt.get(r) or 0) + st['step']}" for r in done),
                 f"update ota20k (CMS 20K {round_label(last_rounds())})", code_of)
         elif done or already:

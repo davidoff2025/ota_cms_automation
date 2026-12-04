@@ -79,11 +79,17 @@ def build_state(events: list[dict]) -> dict:
         elif e.get("类型") == "CMS":
             s["CMS状态"], s["CMS状态时间"] = e.get("状态", ""), e.get("时间", "")
             s["CMS备注"] = e.get("备注", "")
+            if str(e.get("备注", "")).startswith("20K 再放一轮"):
+                s["_再一轮"] = True
         elif e.get("类型") == "冲突":
             s["冲突"].append(e)
     for s in st.values():
         reached = [x for x in STAGES if x in s["阶段"]]
         s["当前阶段"] = reached[-1] if reached else ""
+        # 老批次（没有进入 20K 的阶段记录）但有『20K 再放一轮』备注：当前阶段就是 20K（不写进『阶段』，不补记录）
+        if s.pop("_再一轮", False) and STAGES.index(s["当前阶段"] or "场测") < STAGES.index("20K") \
+                and not s["当前阶段"]:
+            s["当前阶段"] = "20K"
     return st
 
 
@@ -288,19 +294,47 @@ RUNS_NAME = "update_runs.jsonl"
 AGAIN_NOTE = "20K 再放一轮"
 
 
-def rounds_20k(rid: str, s: dict | None, events: list[dict] | None = None) -> int:
-    """20K 一共放了几轮：第一次到 20K 算 1，之后每条『20K 再放一轮』CMS 备注 +1；没到 20K 返回 0。
-    本地没有『进入 20K』记录（老批次 / CMS 回补）但有『再放一轮』备注 → 也按 1 + 备注数算。"""
+def times_20k(rid: str, s: dict | None, events: list[dict] | None = None) -> list[str]:
+    """20K 每一轮的时间（'YYYY-MM-DD HH:MM:SS'，按轮次排）：第 1 轮 = 进入 20K 的阶段记录，之后每条
+    『20K 再放一轮』CMS 备注一轮。本地没有第 1 轮记录（老批次 / CMS 回补）但有再一轮备注 → 第 1 轮记为 ''。
+    没到过 20K 返回 []。"""
     events = load_events() if events is None else events
-    extra = sum(1 for e in events if str(e.get("Rule ID", "")) == rid and e.get("类型") == "CMS"
-                and str(e.get("备注", "")).startswith(AGAIN_NOTE))
-    if (not s or "20K" not in s.get("阶段", {})) and not extra:
-        return 0
-    return 1 + extra
+    again = sorted(str(e.get("时间", "")) for e in events
+                   if str(e.get("Rule ID", "")) == rid and e.get("类型") == "CMS"
+                   and str(e.get("备注", "")).startswith(AGAIN_NOTE))
+    first = str(((s or {}).get("阶段") or {}).get("20K", "") or "")
+    if not first and not again:
+        return []
+    return [first] + again
 
 
-def progress_cells(s: dict | None, rounds: int = 0) -> list[dict]:
-    """进度条每一格：[{stage, label, state: done/current/todo, date('11/17' 或 ''), rounds}]。"""
+def rounds_20k(rid: str, s: dict | None, events: list[dict] | None = None) -> int:
+    """20K 一共放了几轮：第一次到 20K 算 1，之后每条『20K 再放一轮』CMS 备注 +1；没到 20K 返回 0。"""
+    return len(times_20k(rid, s, events))
+
+
+def latest_20k(times: list[str]) -> str:
+    """最近一轮 20K 的时间（没有返回 ''）。"""
+    return max((t for t in times if t), default="")
+
+
+def round_lines(times: list[str]) -> str:
+    """'第1轮 无记录、第2轮 11-22 23:48、第3轮 11-24 14:31、第4轮 12-03 11:40'"""
+    return "、".join(f"第{i}轮 {t[5:16] if t else '无记录'}" for i, t in enumerate(times, 1))
+
+
+def cells_for(rid: str, s: dict | None, events: list[dict] | None = None) -> list[dict]:
+    """某条规则的进度格（20K 那一格用最近一轮的日期，并带上每一轮的时间）。"""
+    return progress_cells(s, times_20k=times_20k(rid, s, events))
+
+
+def progress_cells(s: dict | None, rounds: int = 0, times_20k: list[str] | None = None) -> list[dict]:
+    """进度条每一格：[{stage, label, state: done/current/todo, date('11/17' 或 ''), rounds, round_times}]。
+
+    times_20k 给了：20K 一格的 date 用最近一轮的日期（几轮放开时以最新一次为准），rounds = 轮数，
+    round_times = 每一轮的时间（第 1 轮没记录时为 ''）。"""
+    if times_20k:
+        rounds = len(times_20k)
     stages = (s or {}).get("阶段", {})
     cur = (s or {}).get("当前阶段", "")
     ci = STAGES.index(cur) if cur in STAGES else -1
@@ -308,6 +342,8 @@ def progress_cells(s: dict | None, rounds: int = 0) -> list[dict]:
     out = []
     for i, k in enumerate(STAGES):
         t = str(stages.get(k, "") or "")
+        if k == "20K" and times_20k and latest_20k(times_20k):
+            t = latest_20k(times_20k)          # 放了几轮 20K：以最新一次为准
         date = f"{t[5:7]}/{t[8:10]}" if len(t) >= 10 else ""
         # 比最早一条记录还早的：走过了（早期批次没有记录，只是没日期；不往库里补记录）；
         # 夹在两条记录中间却没有记录的：跳过了（如 5K 直接完全开放，20K 没放过）。
@@ -319,18 +355,21 @@ def progress_cells(s: dict | None, rounds: int = 0) -> list[dict]:
             state = "skipped"
         else:
             state = "todo"
+        if k == "20K" and times_20k and state == "todo":
+            state = "done" if ci > i else "current"   # 只有再一轮备注、没有进入 20K 记录的老批次
         out.append({"stage": k, "label": STAGE_DISPLAY[k], "state": state, "date": date,
-                    "rounds": rounds if k == "20K" else 0})
+                    "rounds": rounds if k == "20K" else 0,
+                    "round_times": list(times_20k or []) if k == "20K" else []})
     return out
 
 
-def progress_line(s: dict | None, rounds: int = 0) -> str:
+def progress_line(s: dict | None, rounds: int = 0, times_20k: list[str] | None = None) -> str:
     """'场测 ✓11/05 → OTA50 ✓11/06 → … → OTA5000 ●11/17 → OTA20000 ○ → 完全开放 ○'；没有记录返回空串。"""
-    if not s or not s.get("阶段"):
+    if (not s or not s.get("阶段")) and not times_20k:
         return ""
     mark = {"done": "✓", "current": "●", "todo": "○", "skipped": "–"}
     parts = []
-    for c in progress_cells(s, rounds):
+    for c in progress_cells(s, rounds, times_20k):
         x = f"{c['label']} {mark[c['state']]}{c['date']}"
         if c["rounds"] > 1:
             x += f"×{c['rounds']}"
@@ -442,6 +481,22 @@ def _selftest() -> int:
     check("进度：5K 直接完全开放 → 20K 显示跳过，更早的算走过",
           [c["state"] for c in _k] == ["done"] * 5 + ["skipped", "current"])
     check("进度条文字", progress_bar({"当前阶段": "5K"}) == "[■■■■■□□] 5K" and progress_bar(None) == "[□□□□□□□] -")
+    _ev = [{"Rule ID": "9", "类型": "CMS", "备注": "20K 再放一轮（第2轮）：9 26255→46255", "时间": "2026-11-22 23:48:53"},
+           {"Rule ID": "9", "类型": "CMS", "备注": "20K 再放一轮（第3轮）：9 46255→66255", "时间": "2026-11-24 14:31:19"},
+           {"Rule ID": "8", "类型": "CMS", "备注": "20K 再放一轮：8 26255→46255", "时间": "2026-12-03 11:40:49"}]
+    _s9 = {"阶段": {"5K": "2026-11-10 10:00:00", "20K": "2026-11-13 10:00:00"}, "当前阶段": "20K"}
+    _t9 = times_20k("9", _s9, _ev)
+    _c9 = next(c for c in cells_for("9", _s9, _ev) if c["stage"] == "20K")
+    check("20K 多轮：每轮时间都在、进度格用最近一轮的日期",
+          _t9 == ["2026-11-13 10:00:00", "2026-11-22 23:48:53", "2026-11-24 14:31:19"]
+          and _c9["date"] == "11/24" and _c9["rounds"] == 3 and _c9["state"] == "current"
+          and "OTA20000 ●11/24×3" in progress_line(_s9, times_20k=_t9))
+    check("老批次只有再一轮备注 → 当前阶段 20K", build_state(_ev)["8"]["当前阶段"] == "20K")
+    _t8 = times_20k("8", None, _ev)
+    check("老批次没有进入 20K 记录：第 1 轮记『无记录』，进度格仍是 20K（最近一轮日期）",
+          _t8 == ["", "2026-12-03 11:40:49"] and round_lines(_t8) == "第1轮 无记录、第2轮 12-03 11:40"
+          and next(c for c in progress_cells(None, times_20k=_t8) if c["stage"] == "20K")["date"] == "12/03")
+    check("没到 20K：没有轮次", times_20k("7", {"阶段": {"5K": "2026-11-10 10:00:00"}}, _ev) == [])
     check("进度行：20K 两轮", "OTA20000 ●11/13×2" in progress_line(
         {"阶段": {"5K": "2026-11-10 00:00:00", "20K": "2026-11-13 00:00:00"}, "当前阶段": "20K"}, 2))
     print("\n自测结果：", "全部通过 ✅" if good else "存在失败 ❌")

@@ -64,7 +64,7 @@ STAGE_LABELS = {
     "ota20k": "OTA20000",
     "ota-all": "完全开放",
     "ota5k-all": "完全开放",        # 内部键：5000 直接完全开放
-    "ota20k-again": "OTA20000",     # 内部键：再放一轮 20K（DASS 不改）
+    "ota20k-again": "OTA20000",     # 内部键：再放一轮 20K（DASS 阶段仍是 OTA20000，当前阶段时间改成这一轮的日期）
 }
 
 # 各递进选项在 DASS『当前阶段』里要找的上一阶段；ota50 无上一阶段，不参与此过滤。
@@ -646,6 +646,19 @@ def stage_date() -> str:
     return _STAGE_DATE or datetime.now().strftime("%Y%m%d")
 
 
+def stage_skip_reason(cur_stage, option: str) -> str:
+    """DASS 这一行要不要跳过：已是目标阶段 → 'already'；已在目标之后 → 'later'（不降级）；要写 → ''。
+    再放一轮 20K：已经是 OTA20000 也要写（当前阶段时间改成这一轮的日期，以最新一轮为准），只跳过已在之后的。"""
+    stage_label = STAGE_LABELS[option]
+    order = list(dict.fromkeys(STAGE_LABELS.values()))
+    cur = str(cur_stage or "").replace(",", "").strip()
+    if cur == stage_label and option != "ota20k-again":
+        return "already"
+    if cur in order and order.index(cur) > order.index(stage_label):
+        return "later"
+    return ""
+
+
 def run_update(fr, page, records, option: str, on_blocked=None) -> dict:
     """update 路径：查询驱动的两阶段『粗筛批量匹配 + 精准回退』更新已存在行。返回统计字典。
 
@@ -751,13 +764,7 @@ def run_update(fr, page, records, option: str, on_blocked=None) -> dict:
         return _run_query(fr, page, filters)
 
     def _stage_skip_reason(row: dict) -> str:
-        """该行当前阶段已经是目标阶段、或已在目标之后时，返回跳过原因；否则空串。"""
-        cur = str(row.get("当前阶段", "") or "").replace(",", "").strip()
-        if cur == stage_label:
-            return "already"
-        if cur in stage_order and stage_order.index(cur) > stage_order.index(stage_label):
-            return "later"
-        return ""
+        return stage_skip_reason(row.get("当前阶段", ""), option)
 
     def _write_row(row_n: int, letters: dict, session: str, tag: str, ruleid: str) -> bool:
         """对一行写入本次更新字段；全部 fill_cell 成功才算更新成功。
@@ -1457,12 +1464,8 @@ def execute(option: str, records: list[dict], excel: str | None = None,
                     return 4
                 records = kept
                 if option == "ota20k-again":
-                    # 再放一轮 20K：DASS 当前阶段保持 OTA20000，不改。
-                    A.set_option(option)
-                    A.set_approved(sorted(norm_ruleid(r.get("ruleid", "")) for r in kept))
-                    A.step("DASS", A.SKIP, "再放一轮 20K：DASS 当前阶段保持 OTA20000，不改")
-                    print(color("\n✓ 再放一轮 20K 完成（CMS）。DASS 当前阶段保持 OTA20000，不改。", "green"))
-                    return 0
+                    # 再放一轮 20K：DASS 当前阶段仍写 OTA20000，当前阶段时间改成这一轮的日期（以最新一轮为准）。
+                    print(color("\n再放一轮 20K（CMS 已完成）：更新 DASS 当前阶段时间为这一轮的日期，阶段仍是 OTA20000。", "bold"))
             navigate_to_fillin(page)
             page.wait_for_timeout(2500)
             # 必须选中『安卓升级状态填报』那个 iframe（有『显示行数』框）。闸门刚打开过展示报表时，
@@ -1509,7 +1512,8 @@ def execute(option: str, records: list[dict], excel: str | None = None,
                 A.set_option(option)
                 stats = run_update(fr, page, records, option, on_blocked=_approve_group) or {}
                 A.set_approved(stats.get("reached", []))
-                DASS_STEP = f"DASS 更新到 {STAGE_LABELS[option]}"
+                DASS_STEP = (f"DASS 更新到 {STAGE_LABELS[option]}" if option != "ota20k-again"
+                             else "DASS 更新当前阶段时间（20K 再一轮）")
                 _w = stats.get("stage1_updated", 0) + stats.get("stage2_updated", 0)
                 _parts = [f"写入 {_w} 个"]
                 for _k, _lab in (("already_at_stage", "本来已是目标阶段"), ("skipped_later_stage", "已在目标之后未动"),
@@ -1623,6 +1627,13 @@ def _selftest() -> int:
         print(f"  [{'PASS' if cond else 'FAIL'}] {name}")
         if not cond:
             ok = False
+
+    check("再放一轮 20K：DASS 已是 OTA20000 也要写（更新当前阶段时间）；已完全开放不降级",
+          stage_skip_reason("OTA20000", "ota20k-again") == "" and stage_skip_reason("完全开放", "ota20k-again") == "later"
+          and stage_skip_reason("OTA5000", "ota20k-again") == "")
+    check("其它档位不变：已是目标 → already，已在之后 → later，之前 → 写",
+          stage_skip_reason("OTA20000", "ota20k") == "already" and stage_skip_reason("OTA20,000", "ota5k") == "later"
+          and stage_skip_reason("OTA1000", "ota5k") == "" and stage_skip_reason("完全开放", "ota-all") == "already")
 
     # —— --auto-approve：全部成功才自动提交；有失败退回人工（非交互终端 → 不提交）——
     import contextlib

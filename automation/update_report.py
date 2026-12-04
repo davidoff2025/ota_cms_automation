@@ -143,20 +143,26 @@ def _bar_html(cells: list[dict]) -> str:
                    f'<div style="{FONT}font-size:12px;font-weight:{weight};color:{tone};margin-top:6px;'
                    f'white-space:nowrap;">{_h(label)}</div>'
                    f'<div style="{FONT}font-size:11px;color:#6b7280;margin-top:2px;">{_h(c["date"]) or "&nbsp;"}</div></td>')
-    return ('<table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;">'
-            f'<tr>{"".join(tds)}</tr></table>')
+    bar = ('<table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;">'
+           f'<tr>{"".join(tds)}</tr></table>')
+    times = next((c.get("round_times") for c in cells if c.get("stage") == "20K" and len(c.get("round_times") or []) > 1), None)
+    if times:
+        from .stage_db import round_lines
+        bar += (f'<div style="{FONT}font-size:11px;color:#6b7280;margin-top:6px;">OTA20000 各轮：'
+                f'{_h(round_lines(times))}（进度以最近一轮为准）</div>')
+    return bar
 
 
 def progress_groups(ids: list[str]) -> list[tuple[list[str], list[dict]]]:
     """按进度相同分组：[(Rule IDs, 进度格)]（同一批阶段都一样时只有一组）。"""
-    from .stage_db import build_state, load_events, progress_cells, rounds_20k
+    from .stage_db import build_state, cells_for, load_events
     ev = load_events()
     state = build_state(ev)
     groups: dict[tuple, tuple[list[str], list[dict]]] = {}
     for rid in ids:
         s = state.get(rid)
-        cells = progress_cells(s, rounds_20k(rid, s, ev))
-        key = tuple((c["state"], c["date"], c["rounds"]) for c in cells)
+        cells = cells_for(rid, s, ev)
+        key = tuple((c["state"], c["date"], c["rounds"], tuple(c.get("round_times") or ())) for c in cells)
         groups.setdefault(key, ([], cells))[0].append(rid)
     return list(groups.values())
 

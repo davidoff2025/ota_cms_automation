@@ -246,16 +246,21 @@ def _print_stage_lines(hit_ids: list[str]) -> None:
     print("    灰度进度：")
     for rid in sorted(hit_ids, key=lambda x: int(x) if x.isdigit() else 0):
         st = _STAGE_STATE.get(rid)
-        if not st:
+        t20 = stage_db.times_20k(rid, st, events)
+        if not st and not t20:
             print(color(f"      {rid}  （没有阶段记录）", "dim"))
             continue
-        note = f"，{st['CMS备注']}" if st.get("CMS备注") else ""
+        st = st or {"阶段": {}, "当前阶段": "", "CMS状态": "", "CMS状态时间": "", "CMS备注": ""}
+        _n = str(st.get("CMS备注") or "")
+        note = f"，{_n[:60]}…" if len(_n) > 60 else (f"，{_n}" if _n else "")
         cms = f"  CMS={st['CMS状态']}（{st['CMS状态时间'][:16]}{note}）" if st["CMS状态"] else ""
         bar = stage_db.progress_bar(st)
         print(f"      {rid}  {bar}{cms}")
-        line = stage_db.progress_line(st, stage_db.rounds_20k(rid, st, events))
+        line = stage_db.progress_line(st, times_20k=t20)
         if line:
             print(color(f"             {line}", "dim"))
+        if len(t20) > 1:
+            print(color(f"             20K 各轮：{stage_db.round_lines(t20)}（进度以最近一轮为准）", "dim"))
         last = stage_db.last_run_for(rid, runs)
         if last:
             res = ("已放开" if rid in last.get("done", []) else
